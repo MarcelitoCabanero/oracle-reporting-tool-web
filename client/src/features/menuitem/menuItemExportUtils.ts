@@ -47,10 +47,23 @@ export interface MenuItemDailyTrendRow {
   netSales: number;
 }
 
+export interface MenuItemStoreTrendRow {
+  locationName: string;
+  activeDays: number;
+  qty: number;
+  grossAmount: number;
+  itemDiscount: number;
+  netSales: number;
+}
+
 export interface MenuItemFilterMeta {
   locationName: string;
   dateFrom: string;
   dateTo: string;
+}
+
+function formatLocationLabel(locationName: string): string {
+  return locationName === 'ALL' ? 'ALL STORES (Consolidated)' : locationName;
 }
 
 function fmtMoney(val: number): string {
@@ -89,7 +102,7 @@ export function exportMenuItemPivotToExcel(
 
   const row1: (string | number)[] = ['MENU ITEM BY SALES TYPE — PIVOT MATRIX'];
   const row2: (string | number)[] = [
-    `Store: ${filters.locationName}   |   Period: ${filters.dateFrom} to ${filters.dateTo}   |   Sales Type Filter: ${
+    `Store: ${formatLocationLabel(filters.locationName)}   |   Period: ${filters.dateFrom} to ${filters.dateTo}   |   Sales Type Filter: ${
       selectedSalesTypeFilter || 'All Sales Types'
     }`,
   ];
@@ -343,7 +356,8 @@ export function exportMenuItemSummaryToExcel(
   dailyTrend: MenuItemDailyTrendRow[],
   totals: MenuItemMetrics,
   filters: MenuItemFilterMeta,
-  majorGroupFilter: string
+  majorGroupFilter: string,
+  storeTrend?: MenuItemStoreTrendRow[]
 ) {
   const wb = XLSX.utils.book_new();
   const totalNet = totals.netSales || 0;
@@ -465,6 +479,32 @@ export function exportMenuItemSummaryToExcel(
     XLSX.utils.book_append_sheet(wb, wsTrend, 'Daily Sales Trend');
   }
 
+  // Sheet 4 (Optional): Per-Store Sales Summary when ALL STORES is loaded
+  if (storeTrend && storeTrend.length > 0) {
+    const storeTotalNet = storeTrend.reduce((s, st) => s + st.netSales, 0);
+    const storeSheetRows: Record<string, string | number>[] = storeTrend.map((st) => ({
+      'Store / Location': st.locationName,
+      'Active Days': st.activeDays,
+      Qty: round2(st.qty),
+      'Amt Total (Gross)': round2(st.grossAmount),
+      'Item Discount': round2(st.itemDiscount),
+      'Net Sales': round2(st.netSales),
+      '% Share': `${(storeTotalNet > 0 ? (st.netSales / storeTotalNet) * 100 : 0).toFixed(2)}%`,
+    }));
+
+    const wsStores = XLSX.utils.json_to_sheet(storeSheetRows);
+    wsStores['!cols'] = [
+      { wch: 24 },
+      { wch: 13 },
+      { wch: 14 },
+      { wch: 18 },
+      { wch: 16 },
+      { wch: 18 },
+      { wch: 12 },
+    ];
+    XLSX.utils.book_append_sheet(wb, wsStores, 'Sales by Store');
+  }
+
   const safeLoc = filters.locationName.replace(/[^a-zA-Z0-9_-]/g, '_');
   const filename = `MenuItem_Summary_${safeLoc}_${filters.dateFrom}_to_${filters.dateTo}.xlsx`;
   XLSX.writeFile(wb, filename);
@@ -489,7 +529,7 @@ export function exportMenuItemSummaryToPdf(
   doc.setFontSize(10);
   doc.setTextColor(100, 110, 130);
   doc.text(
-    `Store: ${filters.locationName}   |   Period: ${filters.dateFrom} to ${filters.dateTo}   |   Major Group: ${
+    `Store: ${formatLocationLabel(filters.locationName)}   |   Period: ${filters.dateFrom} to ${filters.dateTo}   |   Major Group: ${
       majorGroupFilter || 'All Major Groups'
     }   |   Items: ${rows.length}`,
     40,

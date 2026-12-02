@@ -28,6 +28,7 @@ import {
   type MenuItemFilterMeta,
   type MenuItemMetrics,
   type MenuItemSalesTypeRow,
+  type MenuItemStoreTrendRow,
   type MenuItemSummaryRow,
   type PivotedMenuItemRow,
 } from './menuItemExportUtils';
@@ -39,7 +40,7 @@ interface StoreOption {
 }
 
 type MenuItemTab = 'sales-type' | 'summary';
-type TrendGranularity = 'daily' | 'monthly';
+type TrendGranularity = 'store' | 'daily' | 'monthly';
 type ChartMetricMode = 'netSales' | 'qty';
 type TrendSortOrder = 'chronological' | 'desc' | 'asc';
 
@@ -60,6 +61,7 @@ interface MenuItemSavedSession {
   // Tab 2: Summary + Graphical Report
   summaryRows: MenuItemSummaryRow[];
   dailyTrend: MenuItemDailyTrendRow[];
+  storeTrend?: MenuItemStoreTrendRow[];
   majorGroups: string[];
   familyGroups: string[];
   summaryLoadedFilters: MenuItemFilterMeta | null;
@@ -141,6 +143,12 @@ function formatFullDate(dateStr: string): string {
     month: 'short',
     day: 'numeric',
   });
+}
+
+/** "PH002-MOA" -> "MOA" */
+function getShortStoreLabel(locationName: string): string {
+  const idx = locationName.lastIndexOf('-');
+  return idx >= 0 ? locationName.slice(idx + 1).trim() : locationName.trim();
 }
 
 function isZeroValue(value: number): boolean {
@@ -232,6 +240,9 @@ export function MenuItemReport() {
   const [dailyTrend, setDailyTrend] = useState<MenuItemDailyTrendRow[]>(
     () => savedSession.dailyTrend ?? []
   );
+  const [storeTrend, setStoreTrend] = useState<MenuItemStoreTrendRow[]>(
+    () => savedSession.storeTrend ?? []
+  );
   const [majorGroups, setMajorGroups] = useState<string[]>(() => savedSession.majorGroups ?? []);
   const [familyGroups, setFamilyGroups] = useState<string[]>(() => savedSession.familyGroups ?? []);
   const [summaryLoadedFilters, setSummaryLoadedFilters] = useState<MenuItemFilterMeta | null>(
@@ -281,6 +292,7 @@ export function MenuItemReport() {
         hideZeroItems,
         summaryRows,
         dailyTrend,
+        storeTrend,
         majorGroups,
         familyGroups,
         summaryLoadedFilters,
@@ -309,6 +321,7 @@ export function MenuItemReport() {
     hideZeroItems,
     summaryRows,
     dailyTrend,
+    storeTrend,
     majorGroups,
     familyGroups,
     summaryLoadedFilters,
@@ -339,6 +352,7 @@ export function MenuItemReport() {
         setStores(list);
         if (list.length > 0 && list[0]) {
           setSelectedLocation((current) => {
+            if (current === 'ALL') return 'ALL';
             if (current && list.some((s) => s.LOCATIONNAME === current)) {
               return current;
             }
@@ -451,14 +465,22 @@ export function MenuItemReport() {
       }
 
       const loadedTrend: MenuItemDailyTrendRow[] = data.dailyTrend ?? [];
+      const loadedStoreTrend: MenuItemStoreTrendRow[] = data.storeTrend ?? [];
       setSummaryRows(data.rows ?? []);
       setDailyTrend(loadedTrend);
+      setStoreTrend(loadedStoreTrend);
       setMajorGroups(data.majorGroups ?? []);
       setFamilyGroups(data.familyGroups ?? []);
       setSelectedMajorGroup('');
       setSelectedFamilyGroup('');
       setSummarySearch('');
-      setTrendGranularity(loadedTrend.length > 45 ? 'monthly' : 'daily');
+      if (selectedLocation === 'ALL' && loadedStoreTrend.length > 0) {
+        setTrendGranularity('store');
+        setTrendSortOrder('desc');
+      } else {
+        setTrendGranularity(loadedTrend.length > 45 ? 'monthly' : 'daily');
+        setTrendSortOrder('chronological');
+      }
       setSummaryLoadedFilters({
         locationName: selectedLocation,
         dateFrom,
@@ -660,18 +682,37 @@ export function MenuItemReport() {
       }));
   }, [summaryRows]);
 
+  const isAllStoresSummaryLoaded =
+    summaryLoadedFilters?.locationName === 'ALL' && storeTrend.length > 0;
+  const effectiveTrendGranularity: TrendGranularity =
+    trendGranularity === 'store' && !isAllStoresSummaryLoaded ? 'daily' : trendGranularity;
+
   const trendSeries = useMemo(() => {
     let baseSeries: Array<{
       periodKey: string;
       shortLabel: string;
       fullLabel: string;
+      activeDays?: number;
       qty: number;
       grossAmount: number;
       itemDiscount: number;
       netSales: number;
     }>;
 
-    if (trendGranularity === 'daily') {
+    if (effectiveTrendGranularity === 'store') {
+      baseSeries = storeTrend
+        .map((st) => ({
+          periodKey: st.locationName,
+          shortLabel: getShortStoreLabel(st.locationName),
+          fullLabel: st.locationName,
+          activeDays: st.activeDays,
+          qty: st.qty,
+          grossAmount: st.grossAmount,
+          itemDiscount: st.itemDiscount,
+          netSales: st.netSales,
+        }))
+        .sort((a, b) => a.fullLabel.localeCompare(b.fullLabel));
+    } else if (effectiveTrendGranularity === 'daily') {
       baseSeries = dailyTrend.map((d) => ({
         periodKey: d.businessDate,
         shortLabel: formatShortDate(d.businessDate),
@@ -720,7 +761,7 @@ export function MenuItemReport() {
       const valB = trendMetric === 'netSales' ? b.netSales : b.qty;
       return trendSortOrder === 'desc' ? valB - valA : valA - valB;
     });
-  }, [dailyTrend, trendGranularity, trendSortOrder, trendMetric]);
+  }, [dailyTrend, storeTrend, effectiveTrendGranularity, trendSortOrder, trendMetric]);
 
   const trendStats = useMemo(() => {
     if (trendSeries.length === 0) {
@@ -825,6 +866,9 @@ export function MenuItemReport() {
                 value={selectedLocation}
                 onChange={setSelectedLocation}
                 disabled={isLoadingCurrentTab}
+                includeAllOption
+                allOptionLabel="ALL STORES (Consolidated)"
+                placeholder="Type ALL, store code (e.g. MOA), or select..."
               />
             </div>
           </div>
@@ -962,7 +1006,12 @@ export function MenuItemReport() {
               <div className="menuitem-toolbar-bar">
                 <div className="menuitem-toolbar-meta">
                   <span className="menuitem-meta-pill">
-                    Store: <strong>{salesTypeLoadedFilters.locationName}</strong>
+                    Store:{' '}
+                    <strong>
+                      {salesTypeLoadedFilters.locationName === 'ALL'
+                        ? 'ALL STORES (Consolidated)'
+                        : salesTypeLoadedFilters.locationName}
+                    </strong>
                   </span>
                   <span className="menuitem-meta-pill">
                     Period: <strong>{salesTypeLoadedFilters.dateFrom}</strong> to{' '}
@@ -1307,12 +1356,18 @@ export function MenuItemReport() {
                     <div className="d-flex align-items-center gap-2 flex-wrap">
                       <TrendingUp size={18} className="bom-charcoal-text" />
                       <h3 className="h6 fw-bold mb-0 bom-main-heading">
-                        {trendGranularity === 'monthly'
+                        {effectiveTrendGranularity === 'store'
+                          ? 'Daily Menu Item Sales Trend (Per Store)'
+                          : effectiveTrendGranularity === 'monthly'
                           ? 'Monthly Menu Item Sales Trend'
                           : 'Daily Menu Item Sales Trend'}
                       </h3>
                       <span className="menuitem-meta-pill">
-                        {summaryLoadedFilters.locationName}
+                        {summaryLoadedFilters.locationName === 'ALL'
+                          ? `ALL STORES (${storeTrend.length} Active Store${
+                              storeTrend.length === 1 ? '' : 's'
+                            })`
+                          : summaryLoadedFilters.locationName}
                       </span>
 
                       {/* Subtle Info Icon with Tooltip instead of full-width instruction banner */}
@@ -1331,20 +1386,28 @@ export function MenuItemReport() {
                         </button>
                         {showChartInfo && (
                           <div className="menuitem-info-popover" role="tooltip">
-                            Hover over any bar to inspect Date, Qty Sold, Gross Amount, Discount,
-                            and Net Sales. Use the sort controls to rank bars by highest or lowest
-                            sales.
+                            {effectiveTrendGranularity === 'store'
+                              ? 'Hover over any store bar to inspect Active Days, Qty Sold, Gross Amount, Discount, and Net Sales. Switch to Daily or Monthly View for consolidated time trends.'
+                              : 'Hover over any bar to inspect Date, Qty Sold, Gross Amount, Discount, and Net Sales. Use the sort controls to rank bars by highest or lowest sales.'}
                           </div>
                         )}
                       </div>
                     </div>
                     <p className="menuitem-chart-subtext mb-0 mt-1">
-                      Peak {trendGranularity === 'monthly' ? 'Month' : 'Day'}:{' '}
-                      <strong>{trendStats.peakLabel}</strong> (
+                      {effectiveTrendGranularity === 'store'
+                        ? 'Top Store'
+                        : `Peak ${effectiveTrendGranularity === 'monthly' ? 'Month' : 'Day'}`}
+                      : <strong>{trendStats.peakLabel}</strong> (
                       {trendMetric === 'netSales'
                         ? `₱${formatMoney(trendStats.peakVal)}`
                         : `${formatQty(trendStats.peakVal)} units`}
-                      ) • Avg per {trendGranularity === 'monthly' ? 'Month' : 'Day'}:{' '}
+                      ) • Avg per{' '}
+                      {effectiveTrendGranularity === 'store'
+                        ? 'Store'
+                        : effectiveTrendGranularity === 'monthly'
+                        ? 'Month'
+                        : 'Day'}
+                      :{' '}
                       <strong>
                         {trendMetric === 'netSales'
                           ? `₱${formatMoney(trendStats.avgVal)}`
@@ -1364,9 +1427,13 @@ export function MenuItemReport() {
                             : 'menuitem-seg-btn'
                         }`}
                         onClick={() => setTrendSortOrder('chronological')}
-                        title="Order chronologically by date"
+                        title={
+                          effectiveTrendGranularity === 'store'
+                            ? 'Order alphabetically by store'
+                            : 'Order chronologically by date'
+                        }
                       >
-                        Date Order
+                        {effectiveTrendGranularity === 'store' ? 'Store A–Z' : 'Date Order'}
                       </button>
                       <button
                         type="button"
@@ -1395,25 +1462,47 @@ export function MenuItemReport() {
                     </div>
 
                     <div className="btn-group btn-group-sm" role="group" aria-label="Trend Granularity">
+                      {isAllStoresSummaryLoaded && (
+                        <button
+                          type="button"
+                          className={`btn ${
+                            effectiveTrendGranularity === 'store'
+                              ? 'menuitem-seg-btn-active'
+                              : 'menuitem-seg-btn'
+                          }`}
+                          onClick={() => {
+                            setTrendGranularity('store');
+                            setTrendSortOrder('desc');
+                          }}
+                        >
+                          Per Store
+                        </button>
+                      )}
                       <button
                         type="button"
                         className={`btn ${
-                          trendGranularity === 'daily'
+                          effectiveTrendGranularity === 'daily'
                             ? 'menuitem-seg-btn-active'
                             : 'menuitem-seg-btn'
                         }`}
-                        onClick={() => setTrendGranularity('daily')}
+                        onClick={() => {
+                          setTrendGranularity('daily');
+                          setTrendSortOrder('chronological');
+                        }}
                       >
                         Daily View
                       </button>
                       <button
                         type="button"
                         className={`btn ${
-                          trendGranularity === 'monthly'
+                          effectiveTrendGranularity === 'monthly'
                             ? 'menuitem-seg-btn-active'
                             : 'menuitem-seg-btn'
                         }`}
-                        onClick={() => setTrendGranularity('monthly')}
+                        onClick={() => {
+                          setTrendGranularity('monthly');
+                          setTrendSortOrder('chronological');
+                        }}
                       >
                         Monthly View
                       </button>
@@ -1528,9 +1617,20 @@ export function MenuItemReport() {
                                       <div className="menuitem-tooltip-header">
                                         <span>{pt.fullLabel}</span>
                                         {isPeak && (
-                                          <span className="menuitem-tooltip-peak-tag">PEAK</span>
+                                          <span className="menuitem-tooltip-peak-tag">
+                                            {effectiveTrendGranularity === 'store'
+                                              ? 'TOP STORE'
+                                              : 'PEAK'}
+                                          </span>
                                         )}
                                       </div>
+                                      {effectiveTrendGranularity === 'store' &&
+                                        pt.activeDays !== undefined && (
+                                          <div className="menuitem-tooltip-row">
+                                            <span>Active Days</span>
+                                            <strong>{pt.activeDays}</strong>
+                                          </div>
+                                        )}
                                       <div className="menuitem-tooltip-row">
                                         <span>Qty Sold</span>
                                         <strong>{formatQty(pt.qty)}</strong>
@@ -1773,7 +1873,12 @@ export function MenuItemReport() {
               <div className="menuitem-toolbar-bar">
                 <div className="menuitem-toolbar-meta">
                   <span className="menuitem-meta-pill">
-                    Store: <strong>{summaryLoadedFilters.locationName}</strong>
+                    Store:{' '}
+                    <strong>
+                      {summaryLoadedFilters.locationName === 'ALL'
+                        ? `ALL STORES (${storeTrend.length})`
+                        : summaryLoadedFilters.locationName}
+                    </strong>
                   </span>
                   <span className="menuitem-meta-pill">
                     Showing <strong>{filteredSummaryRows.length}</strong> of{' '}
@@ -1860,7 +1965,8 @@ export function MenuItemReport() {
                           dailyTrend,
                           summaryVisibleTotals,
                           summaryLoadedFilters,
-                          selectedMajorGroup
+                          selectedMajorGroup,
+                          storeTrend
                         )
                       }
                       disabled={filteredSummaryRows.length === 0}

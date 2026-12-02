@@ -1,7 +1,12 @@
 import { Router } from 'express';
 import { getPool, sql } from '../../database/db.js';
 import { requireAuth, type AuthenticatedRequest } from '../auth/auth.middleware.js';
-import { enforceStoreScope, listScopedStoresHandler } from '../auth/storeScope.js';
+import {
+  allowedStoresSql,
+  enforceStoreScope,
+  isAllToken,
+  listScopedStoresHandler,
+} from '../auth/storeScope.js';
 
 export const menuItemRouter = Router();
 
@@ -91,7 +96,7 @@ menuItemRouter.get('/stores', listScopedStoresHandler);
  * POST /api/reports/menu-item/by-sales-type
  * Queries dbo.dts_details for Menu Item by Sales Type (REVENUECENTERNAME)
  */
-menuItemRouter.post('/by-sales-type', async (req, res) => {
+menuItemRouter.post('/by-sales-type', async (req: AuthenticatedRequest, res) => {
   const { locationName, dateFrom, dateTo } = req.body ?? {};
 
   if (!locationName || typeof locationName !== 'string' || !locationName.trim()) {
@@ -110,17 +115,26 @@ menuItemRouter.post('/by-sales-type', async (req, res) => {
   }
 
   const trimmedLocation = locationName.trim();
+  const isAllStores = isAllToken(trimmedLocation);
 
   try {
     const pool = await getPool();
-    const result = await pool
+    const request = pool
       .request()
       .input('locationName', sql.VarChar(100), trimmedLocation)
       .input('dateFrom', sql.Date, dateFrom)
-      .input('dateTo', sql.Date, dateTo)
-      .query(`
+      .input('dateTo', sql.Date, dateTo);
+
+    const locationWhereClause = isAllStores
+      ? allowedStoresSql(request, req.allowedStoreNames, 'locationname')
+      : 'AND locationname = @locationName';
+
+    const locationSelectExpr = isAllStores ? `'ALL' AS Locationname` : 'Locationname';
+    const locationGroupByExpr = isAllStores ? '' : 'Locationname,';
+
+    const result = await request.query(`
         SELECT 
-          Locationname,
+          ${locationSelectExpr},
           ITEMNUMBER,
           ITEMNAME,
           SUM(LINECOUNT) AS qty,
@@ -147,9 +161,9 @@ menuItemRouter.post('/by-sales-type', async (req, res) => {
         WHERE businessdate BETWEEN @dateFrom AND @dateTo
           AND TRANSACTIONTYPE = 'Item Sale'
           AND ITEMNUMBER NOT IN (9801, 9802, 9803)
-          AND locationname = @locationName
+          ${locationWhereClause}
         GROUP BY
-          Locationname,
+          ${locationGroupByExpr}
           ITEMNUMBER,
           ITEMNAME,
           REVENUECENTERNAME
@@ -165,7 +179,7 @@ menuItemRouter.post('/by-sales-type', async (req, res) => {
       salesTypeSet.add(salesType);
 
       return {
-        locationName: String(row.Locationname ?? trimmedLocation),
+        locationName: isAllStores ? 'ALL' : String(row.Locationname ?? trimmedLocation),
         itemNumber: String(row.ITEMNUMBER ?? ''),
         itemName: String(row.ITEMNAME ?? ''),
         qty: Number(row.qty ?? 0),
@@ -191,7 +205,7 @@ menuItemRouter.post('/by-sales-type', async (req, res) => {
 
     res.json({
       filters: {
-        locationName: trimmedLocation,
+        locationName: isAllStores ? 'ALL' : trimmedLocation,
         dateFrom,
         dateTo,
       },
@@ -209,9 +223,9 @@ menuItemRouter.post('/by-sales-type', async (req, res) => {
 
 /**
  * POST /api/reports/menu-item/summary
- * Queries dbo.dts_details for Menu Item Summary + Daily Sales Trend for Graphical Report
+ * Queries dbo.dts_details for Menu Item Summary + Daily Sales Trend (+ Per-Store Trend when ALL stores selected)
  */
-menuItemRouter.post('/summary', async (req, res) => {
+menuItemRouter.post('/summary', async (req: AuthenticatedRequest, res) => {
   const { locationName, dateFrom, dateTo } = req.body ?? {};
 
   if (!locationName || typeof locationName !== 'string' || !locationName.trim()) {
@@ -230,6 +244,7 @@ menuItemRouter.post('/summary', async (req, res) => {
   }
 
   const trimmedLocation = locationName.trim();
+  const isAllStores = isAllToken(trimmedLocation);
 
   try {
     const pool = await getPool();
@@ -262,10 +277,66 @@ menuItemRouter.post('/summary', async (req, res) => {
       .input('dateFrom', sql.Date, dateFrom)
       .input('dateTo', sql.Date, dateTo);
 
-    const [summaryRes, trendRes] = await Promise.all([
+    const summaryLocationWhere = isAllStores
+      ? allowedStoresSql(summaryRequest, req.allowedStoreNames, 'd.locationname')
+      : 'AND d.locationname = @locationName';
+
+    const trendLocationWhere = isAllStores
+      ? allowedStoresSql(trendRequest, req.allowedStoreNames, 'locationname')
+      : 'AND locationname = @locationName';
+
+    const summaryLocationSelect = isAllStores ? `'ALL' AS Locationname` : 'd.Locationname';
+    const summaryLocationGroupBy = isAllStores ? '' : 'd.Locationname,';
+
+    const storeTrendPromise = isAllStores
+      ? (() => {
+          const storeTrendRequest = pool
+            .request()
+            .input('dateFrom', sql.Date, dateFrom)
+            .input('dateTo', sql.Date, dateTo);
+          const storeTrendWhere = allowedStoresSql(
+            storeTrendRequest,
+            req.allowedStoreNames,
+            'locationname'
+          );
+          return storeTrendRequest.query(`
+            SELECT
+              locationname AS Locationname,
+              COUNT(DISTINCT businessdate) AS activeDays,
+              SUM(LINECOUNT) AS qty,
+              SUM(LINETOTAL) AS AmtTotal,
+              ROUND(
+                SUM(
+                  CASE
+                    WHEN TRANSACTIONTYPE = 'Item Sale'
+                      THEN (
+                        ISNULL(LessVAT, 0) +
+                        ISNULL(LessSC, 0) +
+                        ISNULL(LessPWD, 0) +
+                        ISNULL(lessEMP, 0) +
+                        ISNULL(lessNationalAth, 0)
+                      )
+                    ELSE 0
+                  END
+                ),
+                2
+              ) AS itemDiscount,
+              SUM(netsales) AS netsales
+            FROM dbo.dts_details
+            WHERE businessdate BETWEEN @dateFrom AND @dateTo
+              AND TRANSACTIONTYPE = 'Item Sale'
+              AND ITEMNUMBER NOT IN (9801, 9802, 9803)
+              ${storeTrendWhere}
+            GROUP BY locationname
+            ORDER BY SUM(netsales) DESC, locationname ASC
+          `);
+        })()
+      : Promise.resolve(null);
+
+    const [summaryRes, trendRes, storeTrendRes] = await Promise.all([
       summaryRequest.query(`
         SELECT
-          d.Locationname,
+          ${summaryLocationSelect},
           d.ITEMNUMBER,
           d.ITEMNAME,
           ${majorSelectExpr} AS MajorGroup,
@@ -294,9 +365,9 @@ menuItemRouter.post('/summary', async (req, res) => {
         WHERE d.businessdate BETWEEN @dateFrom AND @dateTo
           AND d.TRANSACTIONTYPE = 'Item Sale'
           AND d.ITEMNUMBER NOT IN (9801, 9802, 9803)
-          AND d.locationname = @locationName
+          ${summaryLocationWhere}
         GROUP BY
-          d.Locationname,
+          ${summaryLocationGroupBy}
           d.ITEMNUMBER,
           d.ITEMNAME,
           ${majorSelectExpr},
@@ -330,10 +401,11 @@ menuItemRouter.post('/summary', async (req, res) => {
         WHERE businessdate BETWEEN @dateFrom AND @dateTo
           AND TRANSACTIONTYPE = 'Item Sale'
           AND ITEMNUMBER NOT IN (9801, 9802, 9803)
-          AND locationname = @locationName
+          ${trendLocationWhere}
         GROUP BY businessdate
         ORDER BY businessdate ASC
       `),
+      storeTrendPromise,
     ]);
 
     const majorGroupSet = new Set<string>();
@@ -346,7 +418,7 @@ menuItemRouter.post('/summary', async (req, res) => {
       familyGroupSet.add(familyGroup);
 
       return {
-        locationName: String(row.Locationname ?? trimmedLocation),
+        locationName: isAllStores ? 'ALL' : String(row.Locationname ?? trimmedLocation),
         itemNumber: String(row.ITEMNUMBER ?? ''),
         itemName: String(row.ITEMNAME ?? ''),
         majorGroup,
@@ -360,6 +432,15 @@ menuItemRouter.post('/summary', async (req, res) => {
 
     const dailyTrend = trendRes.recordset.map((row) => ({
       businessDate: formatDateOnly(row.businessdate),
+      qty: Number(row.qty ?? 0),
+      grossAmount: Number(row.AmtTotal ?? 0),
+      itemDiscount: Number(row.itemDiscount ?? 0),
+      netSales: Number(row.netsales ?? 0),
+    }));
+
+    const storeTrend = (storeTrendRes?.recordset ?? []).map((row) => ({
+      locationName: String(row.Locationname ?? '').trim(),
+      activeDays: Number(row.activeDays ?? 0),
       qty: Number(row.qty ?? 0),
       grossAmount: Number(row.AmtTotal ?? 0),
       itemDiscount: Number(row.itemDiscount ?? 0),
@@ -382,7 +463,7 @@ menuItemRouter.post('/summary', async (req, res) => {
 
     res.json({
       filters: {
-        locationName: trimmedLocation,
+        locationName: isAllStores ? 'ALL' : trimmedLocation,
         dateFrom,
         dateTo,
       },
@@ -390,6 +471,7 @@ menuItemRouter.post('/summary', async (req, res) => {
       familyGroups,
       rows,
       dailyTrend,
+      storeTrend,
       totals,
     });
   } catch (error) {

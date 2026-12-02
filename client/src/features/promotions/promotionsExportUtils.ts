@@ -83,8 +83,109 @@ export interface PromotionFilterMeta {
   locationName: string;
   dateFrom: string;
   dateTo: string;
+  itemNumbers?: string[];
+  promoNames?: string[];
   itemNumber?: string | null;
   promoName?: string | null;
+}
+
+export interface PromotionYoYYearSummary {
+  year: number;
+  periodLabel: string;
+  dateFrom: string;
+  dateTo: string;
+  qty: number;
+  amt: number;
+  netSales: number;
+  checkCount: number;
+  activeStoreCount: number;
+  uniquePromoCount: number;
+}
+
+export interface PromotionYoYPromoMetric {
+  qty: number;
+  amt: number;
+  netSales: number;
+  checkCount: number;
+}
+
+export interface PromotionYoYPromoRow {
+  itemNumber: string;
+  itemName: string;
+  yearly: Record<number, PromotionYoYPromoMetric>;
+  latestAmt: number;
+  prevAmt: number;
+  latestQty: number;
+  prevQty: number;
+  latestChecks: number;
+  prevChecks: number;
+  amtGrowthPct: number | null;
+  qtyGrowthPct: number | null;
+  checkGrowthPct: number | null;
+  totalAmtAllYears: number;
+}
+
+export interface PromotionYoYResponse {
+  filters: {
+    locationName: string;
+    dateFrom: string;
+    dateTo: string;
+    itemNumbers: string[];
+    yearsBack: 2 | 3 | 5;
+  };
+  years: PromotionYoYYearSummary[];
+  byPromo: PromotionYoYPromoRow[];
+  overlapWarning?: string | null;
+}
+
+export interface PromotionHourlyBucket {
+  hour: number;
+  qty: number;
+  amt: number;
+  netSales: number;
+  checkCount: number;
+}
+
+export interface PromotionHourlyPromoSeries {
+  itemNumber: string;
+  itemName: string;
+  totalAmt: number;
+  totalQty: number;
+  totalChecks: number;
+  hourly: PromotionHourlyBucket[];
+}
+
+export interface PromotionHourlyResponse {
+  supported: boolean;
+  reason?: string;
+  filters: {
+    locationName: string;
+    dateFrom: string;
+    dateTo: string;
+    itemNumbers: string[];
+  };
+  hourly: PromotionHourlyBucket[];
+  byPromo: PromotionHourlyPromoSeries[];
+}
+
+export function formatPromoFilterLabel(filters: PromotionFilterMeta): string {
+  const codes = filters.itemNumbers ?? (filters.itemNumber ? [filters.itemNumber] : []);
+  const names = filters.promoNames ?? (filters.promoName ? [filters.promoName] : []);
+  if (codes.length === 0) {
+    return filters.promoName ? filters.promoName : 'All Promotions';
+  }
+  if (codes.length === 1) {
+    return names[0] ? `${codes[0]} - ${names[0]}` : codes[0];
+  }
+  const preview = names.length > 0 ? names.slice(0, 3).join(', ') : codes.slice(0, 3).join(', ');
+  const suffix = codes.length > 3 ? ` +${codes.length - 3} more` : '';
+  return `${codes.length} Promos (${preview}${suffix})`;
+}
+
+function formatHourSlotLabel(hour: number): string {
+  const h12 = hour % 12 === 0 ? 12 : hour % 12;
+  const suffix = hour < 12 ? 'AM' : 'PM';
+  return `${h12}:00 ${suffix}`;
 }
 
 function fmtMoney(val: number): string {
@@ -115,8 +216,19 @@ export function exportPromotionsToExcel(params: {
   dailyTrend: PromotionDailyTrendRow[];
   filters: PromotionFilterMeta;
   activeDrilldown?: PromotionCheckDetailsResponse | null;
+  yoyData?: PromotionYoYResponse | null;
+  hourlyData?: PromotionHourlyResponse | null;
 }) {
-  const { rows, consolidatedPromos, storePerformance, dailyTrend, filters, activeDrilldown } = params;
+  const {
+    rows,
+    consolidatedPromos,
+    storePerformance,
+    dailyTrend,
+    filters,
+    activeDrilldown,
+    yoyData,
+    hourlyData,
+  } = params;
   const wb = XLSX.utils.book_new();
 
   const totalAmt = rows.reduce((s, r) => s + r.amt, 0);
@@ -231,7 +343,63 @@ export function exportPromotionsToExcel(params: {
     XLSX.utils.book_append_sheet(wb, wsTrend, 'Daily Promo Trend');
   }
 
-  // Sheet 5 (Optional): Active Promo Drill-down Items
+  // Sheet 5 (Optional): Year-by-Year Comparison
+  if (yoyData && yoyData.years.length > 0) {
+    const yoyRows: Record<string, string | number>[] = yoyData.years.map((yr, idx) => {
+      const prev = idx > 0 ? yoyData.years[idx - 1] : null;
+      const amtDeltaPct =
+        prev && prev.amt > 0 ? `${(((yr.amt - prev.amt) / prev.amt) * 100).toFixed(2)}%` : '—';
+      return {
+        Year: yr.periodLabel,
+        'Date From': yr.dateFrom,
+        'Date To': yr.dateTo,
+        'Active Promos': yr.uniquePromoCount,
+        'Participating Stores': yr.activeStoreCount,
+        'Guest Checks': yr.checkCount,
+        'Qty Sold': round2(yr.qty),
+        'Total Amount (AMT)': round2(yr.amt),
+        'YoY AMT Growth': amtDeltaPct,
+      };
+    });
+    const wsYoY = XLSX.utils.json_to_sheet(yoyRows);
+    wsYoY['!cols'] = [
+      { wch: 10 },
+      { wch: 14 },
+      { wch: 14 },
+      { wch: 15 },
+      { wch: 20 },
+      { wch: 14 },
+      { wch: 14 },
+      { wch: 18 },
+      { wch: 16 },
+    ];
+    XLSX.utils.book_append_sheet(wb, wsYoY, 'Year-by-Year Promo');
+  }
+
+  // Sheet 6 (Optional): Hourly Promo Performance
+  if (hourlyData && hourlyData.supported && hourlyData.hourly.length > 0) {
+    const totalHourlyAmt = hourlyData.hourly.reduce((s, h) => s + h.amt, 0);
+    const hourlyRows: Record<string, string | number>[] = hourlyData.hourly.map((h) => ({
+      'Hour Slot': formatHourSlotLabel(h.hour),
+      'Hour (24h)': `${String(h.hour).padStart(2, '0')}:00`,
+      'Guest Checks': h.checkCount,
+      'Qty Sold': round2(h.qty),
+      'Amount (AMT)': round2(h.amt),
+      '% of Day': totalHourlyAmt > 0 ? `${((h.amt / totalHourlyAmt) * 100).toFixed(2)}%` : '0.00%',
+    }));
+    const wsHourly = XLSX.utils.json_to_sheet(hourlyRows);
+    wsHourly['!cols'] = [
+      { wch: 14 },
+      { wch: 12 },
+      { wch: 14 },
+      { wch: 14 },
+      { wch: 18 },
+      { wch: 12 },
+    ];
+    XLSX.utils.book_append_sheet(wb, wsHourly, 'Hourly Promo Profile');
+  }
+
+  // Sheet 7 (Optional): Active Promo Drill-down Items
   if (activeDrilldown && activeDrilldown.pairedItems.length > 0) {
     const drillRows: Record<string, string | number>[] = activeDrilldown.pairedItems.map(
       (item) => ({
@@ -293,11 +461,9 @@ export function exportPromotionsToPdf(params: {
   doc.text(
     `Store Filter: ${
       filters.locationName === 'ALL' ? 'ALL STORES (Consolidated)' : filters.locationName
-    }   |   Promo Filter: ${
-      filters.promoName
-        ? `${filters.itemNumber ? `${filters.itemNumber} - ` : ''}${filters.promoName}`
-        : filters.itemNumber || 'All Promotions'
-    }   |   Period: ${filters.dateFrom} to ${filters.dateTo}   |   View: ${
+    }   |   Promo Filter: ${formatPromoFilterLabel(filters)}   |   Period: ${
+      filters.dateFrom
+    } to ${filters.dateTo}   |   View: ${
       groupMode === 'consolidated' ? 'Consolidated by Promotion' : 'By Store & Promotion'
     }`,
     40,

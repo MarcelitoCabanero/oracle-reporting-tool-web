@@ -8,12 +8,17 @@ import {
   type RefObject,
 } from 'react';
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowUp,
   ArrowUpDown,
   Award,
   BarChart3,
   CalendarDays,
+  CalendarRange,
+  Check,
+  ChevronDown,
+  Clock,
   Eye,
   FileSpreadsheet,
   FileText,
@@ -29,6 +34,7 @@ import {
   Sparkles,
   Store as StoreIcon,
   Tag,
+  TrendingDown,
   TrendingUp,
   X,
 } from 'lucide-react';
@@ -40,13 +46,17 @@ import {
 import {
   exportPromotionsToExcel,
   exportPromotionsToPdf,
+  formatPromoFilterLabel,
   type ConsolidatedPromoRow,
   type PromotionCatalogItem,
   type PromotionCheckDetailsResponse,
   type PromotionDailyTrendRow,
   type PromotionFilterMeta,
+  type PromotionHourlyBucket,
+  type PromotionHourlyResponse,
   type PromotionPairedItem,
   type PromotionSummaryRow,
+  type PromotionYoYResponse,
   type StorePromoPerformanceRow,
 } from './promotionsExportUtils';
 
@@ -54,6 +64,10 @@ type PromotionsTab = 'monitoring' | 'analytics';
 type GroupMode = 'store-item' | 'consolidated';
 type TrendGranularity = 'daily' | 'monthly';
 type ChartMetricMode = 'amt' | 'qty';
+type ExtendedMetricMode = 'amt' | 'qty' | 'checks';
+type YoYMode = 'general' | 'specific';
+type YoYYearsBack = 2 | 3 | 5;
+type HourlyRangeMode = 'active' | 'full24';
 type TrendSortOrder = 'chronological' | 'desc' | 'asc';
 type TableSortDirection = 'asc' | 'desc';
 
@@ -82,7 +96,8 @@ const PROMOTIONS_SESSION_KEY = 'oracle-session-promotions';
 interface PromotionsSavedSession {
   activeTab: PromotionsTab;
   selectedLocation: string;
-  selectedCatalogPromo: string; // 'ALL' or itemNumber from dts_object
+  selectedCatalogPromo?: string; // Legacy single-select key (migrated on load)
+  selectedCatalogPromos?: string[]; // [] = ALL PROMOTIONS, non-empty = specific promo itemNumbers
   dateFrom: string;
   dateTo: string;
   rows: PromotionSummaryRow[];
@@ -101,6 +116,11 @@ interface PromotionsSavedSession {
   pinnedPromoIds?: string[];
   storeItemSort?: { field: StoreItemSortField; dir: TableSortDirection };
   consolidatedSort?: { field: ConsolidatedSortField; dir: TableSortDirection };
+  yoyYearsBack?: YoYYearsBack;
+  yoyMode?: YoYMode;
+  yoyMetric?: ExtendedMetricMode;
+  hourlyRangeMode?: HourlyRangeMode;
+  hourlyMetric?: ExtendedMetricMode;
 }
 
 function loadPromotionsSession(): Partial<PromotionsSavedSession> {
@@ -201,7 +221,7 @@ function computeNiceAxisScale(maxVal: number): { axisMax: number; ticks: number[
   };
 }
 
-function formatAxisTick(value: number, metric: ChartMetricMode): string {
+function formatAxisTick(value: number, metric: ExtendedMetricMode): string {
   if (value === 0) return metric === 'amt' ? '₱0' : '0';
   const abs = Math.abs(value);
   const prefix = metric === 'amt' ? '₱' : '';
@@ -214,6 +234,26 @@ function formatAxisTick(value: number, metric: ChartMetricMode): string {
     return `${prefix}${Number.isInteger(k) ? k.toFixed(0) : k.toFixed(1)}K`;
   }
   return `${prefix}${Math.round(value).toLocaleString('en-PH')}`;
+}
+
+function formatHourShort(hour: number): string {
+  const h12 = hour % 12 === 0 ? 12 : hour % 12;
+  return `${h12}${hour < 12 ? 'a' : 'p'}`;
+}
+
+function formatHourRange(hour: number): string {
+  const fmt = (h: number) => {
+    const norm = ((h % 24) + 24) % 24;
+    const h12 = norm % 12 === 0 ? 12 : norm % 12;
+    return `${h12}:00 ${norm < 12 ? 'AM' : 'PM'}`;
+  };
+  return `${fmt(hour)} – ${fmt(hour + 1)}`;
+}
+
+function formatMetricValue(value: number, metric: ExtendedMetricMode): string {
+  if (metric === 'amt') return `₱${formatMoney(value)}`;
+  if (metric === 'checks') return `${Math.round(value).toLocaleString('en-PH')}`;
+  return formatQty(value);
 }
 
 export function PromotionsReport() {
@@ -231,9 +271,15 @@ export function PromotionsReport() {
   const [selectedLocation, setSelectedLocation] = useState<string>(
     () => savedSession.selectedLocation ?? 'ALL'
   );
-  const [selectedCatalogPromo, setSelectedCatalogPromo] = useState<string>(
-    () => savedSession.selectedCatalogPromo ?? 'ALL'
-  );
+  const [selectedCatalogPromos, setSelectedCatalogPromos] = useState<string[]>(() => {
+    if (Array.isArray(savedSession.selectedCatalogPromos)) {
+      return savedSession.selectedCatalogPromos.filter((id) => id && id !== 'ALL');
+    }
+    if (savedSession.selectedCatalogPromo && savedSession.selectedCatalogPromo !== 'ALL') {
+      return [savedSession.selectedCatalogPromo];
+    }
+    return [];
+  });
   const [dateFrom, setDateFrom] = useState<string>(
     () => savedSession.dateFrom ?? yesterdayString()
   );
@@ -304,6 +350,32 @@ export function PromotionsReport() {
   }>(() => savedSession.consolidatedSort ?? { field: 'amt', dir: 'desc' });
   const [showAllLeaderboardPromos, setShowAllLeaderboardPromos] = useState<boolean>(false);
 
+  // Year-by-Year Comparison & Hourly Promo Performance state (non-blocking parallel loaders)
+  const [yoyData, setYoyData] = useState<PromotionYoYResponse | null>(null);
+  const [yoyLoading, setYoyLoading] = useState<boolean>(false);
+  const [yoyError, setYoyError] = useState<string | null>(null);
+  const [yoyYearsBack, setYoyYearsBack] = useState<YoYYearsBack>(
+    () => savedSession.yoyYearsBack ?? 3
+  );
+  const [yoyMode, setYoyMode] = useState<YoYMode>(() => savedSession.yoyMode ?? 'general');
+  const [yoyMetric, setYoyMetric] = useState<ExtendedMetricMode>(
+    () => savedSession.yoyMetric ?? 'amt'
+  );
+  const yoyAbortRef = useRef<AbortController | null>(null);
+
+  const [hourlyData, setHourlyData] = useState<PromotionHourlyResponse | null>(null);
+  const [hourlyLoading, setHourlyLoading] = useState<boolean>(false);
+  const [hourlyError, setHourlyError] = useState<string | null>(null);
+  const [hourlyRangeMode, setHourlyRangeMode] = useState<HourlyRangeMode>(
+    () => savedSession.hourlyRangeMode ?? 'active'
+  );
+  const [hourlyMetric, setHourlyMetric] = useState<ExtendedMetricMode>(
+    () => savedSession.hourlyMetric ?? 'amt'
+  );
+  const [hourlyPromoFilter, setHourlyPromoFilter] = useState<string>('ALL');
+  const hourlyAbortRef = useRef<AbortController | null>(null);
+  const hydratedSecondaryRef = useRef<boolean>(false);
+
   // Drill-down state (Items Used in Promo + per-plan cache for Pin-to-Compare Matrix)
   const [drilldownLoading, setDrilldownLoading] = useState<boolean>(false);
   const [drilldownError, setDrilldownError] = useState<string | null>(null);
@@ -325,7 +397,7 @@ export function PromotionsReport() {
       const payload: PromotionsSavedSession = {
         activeTab,
         selectedLocation,
-        selectedCatalogPromo,
+        selectedCatalogPromos,
         dateFrom,
         dateTo,
         rows,
@@ -344,6 +416,11 @@ export function PromotionsReport() {
         pinnedPromoIds,
         storeItemSort,
         consolidatedSort,
+        yoyYearsBack,
+        yoyMode,
+        yoyMetric,
+        hourlyRangeMode,
+        hourlyMetric,
       };
       window.sessionStorage.setItem(PROMOTIONS_SESSION_KEY, JSON.stringify(payload));
     } catch {
@@ -352,7 +429,7 @@ export function PromotionsReport() {
   }, [
     activeTab,
     selectedLocation,
-    selectedCatalogPromo,
+    selectedCatalogPromos,
     dateFrom,
     dateTo,
     rows,
@@ -371,6 +448,11 @@ export function PromotionsReport() {
     pinnedPromoIds,
     storeItemSort,
     consolidatedSort,
+    yoyYearsBack,
+    yoyMode,
+    yoyMetric,
+    hourlyRangeMode,
+    hourlyMetric,
   ]);
 
   // Fetch active physical stores AND promotion catalog from dts_object on mount
@@ -410,13 +492,167 @@ export function PromotionsReport() {
     };
   }, [token]);
 
-  // Find selected catalog item metadata
-  const selectedCatalogPromoMeta = useMemo(() => {
-    if (!selectedCatalogPromo || selectedCatalogPromo === 'ALL') return null;
-    return promoCatalog.find((p) => p.itemNumber === selectedCatalogPromo) ?? null;
-  }, [promoCatalog, selectedCatalogPromo]);
+  // Resolve selected catalog items metadata
+  const selectedCatalogPromoItems = useMemo(() => {
+    if (selectedCatalogPromos.length === 0) return [];
+    const map = new Map(promoCatalog.map((p) => [p.itemNumber, p]));
+    return selectedCatalogPromos
+      .map((code) => map.get(code))
+      .filter((p): p is PromotionCatalogItem => Boolean(p));
+  }, [promoCatalog, selectedCatalogPromos]);
 
-  // Generate Promotions Summary Report
+  // Abort pending secondary requests on unmount
+  useEffect(() => {
+    return () => {
+      yoyAbortRef.current?.abort();
+      hourlyAbortRef.current?.abort();
+    };
+  }, []);
+
+  // Non-blocking fetcher for Year-by-Year Comparison
+  async function fetchYoYComparison(params: {
+    locationName: string;
+    dateFrom: string;
+    dateTo: string;
+    itemNumbers: string[];
+    yearsBack: YoYYearsBack;
+  }) {
+    if (!token) return;
+    yoyAbortRef.current?.abort();
+    const controller = new AbortController();
+    yoyAbortRef.current = controller;
+
+    setYoyLoading(true);
+    setYoyError(null);
+
+    try {
+      const res = await fetch('/api/reports/promotions/yoy-comparison', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        signal: controller.signal,
+        body: JSON.stringify({
+          locationName: params.locationName,
+          dateFrom: params.dateFrom,
+          dateTo: params.dateTo,
+          itemNumbers: params.itemNumbers.length > 0 ? params.itemNumbers : undefined,
+          yearsBack: params.yearsBack,
+        }),
+      });
+
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Failed to load Year-by-Year promo comparison.');
+      }
+
+      if (!controller.signal.aborted) {
+        setYoyData(data as PromotionYoYResponse);
+      }
+    } catch (err) {
+      if ((err as Error).name === 'AbortError') return;
+      if (!controller.signal.aborted) {
+        setYoyError((err as Error).message);
+      }
+    } finally {
+      if (!controller.signal.aborted) {
+        setYoyLoading(false);
+      }
+    }
+  }
+
+  // Non-blocking fetcher for Hourly Promo Performance
+  async function fetchHourlyProfile(params: {
+    locationName: string;
+    dateFrom: string;
+    dateTo: string;
+    itemNumbers: string[];
+  }) {
+    if (!token) return;
+    hourlyAbortRef.current?.abort();
+    const controller = new AbortController();
+    hourlyAbortRef.current = controller;
+
+    setHourlyLoading(true);
+    setHourlyError(null);
+    setHourlyPromoFilter('ALL');
+
+    try {
+      const res = await fetch('/api/reports/promotions/hourly', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        signal: controller.signal,
+        body: JSON.stringify({
+          locationName: params.locationName,
+          dateFrom: params.dateFrom,
+          dateTo: params.dateTo,
+          itemNumbers: params.itemNumbers.length > 0 ? params.itemNumbers : undefined,
+        }),
+      });
+
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Failed to load Hourly promo performance.');
+      }
+
+      if (!controller.signal.aborted) {
+        setHourlyData(data as PromotionHourlyResponse);
+      }
+    } catch (err) {
+      if ((err as Error).name === 'AbortError') return;
+      if (!controller.signal.aborted) {
+        setHourlyError((err as Error).message);
+      }
+    } finally {
+      if (!controller.signal.aborted) {
+        setHourlyLoading(false);
+      }
+    }
+  }
+
+  // Hydrate YoY and Hourly cards once if loadedFilters was restored from sessionStorage
+  useEffect(() => {
+    if (!token || !loadedFilters || hydratedSecondaryRef.current) return;
+    hydratedSecondaryRef.current = true;
+    const restoredItems =
+      loadedFilters.itemNumbers ??
+      (loadedFilters.itemNumber ? [loadedFilters.itemNumber] : []);
+    void fetchYoYComparison({
+      locationName: loadedFilters.locationName,
+      dateFrom: loadedFilters.dateFrom,
+      dateTo: loadedFilters.dateTo,
+      itemNumbers: restoredItems,
+      yearsBack: yoyYearsBack,
+    });
+    void fetchHourlyProfile({
+      locationName: loadedFilters.locationName,
+      dateFrom: loadedFilters.dateFrom,
+      dateTo: loadedFilters.dateTo,
+      itemNumbers: restoredItems,
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [token, loadedFilters]);
+
+  function handleChangeYoYYearsBack(nextYears: YoYYearsBack) {
+    setYoyYearsBack(nextYears);
+    if (!loadedFilters) return;
+    const activeItems =
+      loadedFilters.itemNumbers ??
+      (loadedFilters.itemNumber ? [loadedFilters.itemNumber] : []);
+    void fetchYoYComparison({
+      locationName: loadedFilters.locationName,
+      dateFrom: loadedFilters.dateFrom,
+      dateTo: loadedFilters.dateTo,
+      itemNumbers: activeItems,
+      yearsBack: nextYears,
+    });
+  }
+
+  // Generate Promotions Summary Report + parallel YoY & Hourly analytical cards
   async function handleGenerateReport() {
     if (!selectedLocation) {
       setError('Please select a Store / Location (or ALL STORES).');
@@ -437,10 +673,25 @@ export function PromotionsReport() {
     setDrilldownByPromo({});
     setDrilldownError(null);
     setUserClearedPins(false);
+    hydratedSecondaryRef.current = true;
 
-    const filterItemNum =
-      selectedCatalogPromo && selectedCatalogPromo !== 'ALL' ? selectedCatalogPromo : '';
-    const filterPromoName = selectedCatalogPromoMeta?.itemName ?? '';
+    const filterItemNumbers = [...selectedCatalogPromos];
+    const filterPromoNames = selectedCatalogPromoItems.map((p) => p.itemName);
+
+    // Kick off non-blocking parallel fetches for YoY & Hourly cards right away
+    void fetchYoYComparison({
+      locationName: selectedLocation,
+      dateFrom,
+      dateTo,
+      itemNumbers: filterItemNumbers,
+      yearsBack: yoyYearsBack,
+    });
+    void fetchHourlyProfile({
+      locationName: selectedLocation,
+      dateFrom,
+      dateTo,
+      itemNumbers: filterItemNumbers,
+    });
 
     try {
       const res = await fetch('/api/reports/promotions/summary', {
@@ -453,8 +704,9 @@ export function PromotionsReport() {
           locationName: selectedLocation,
           dateFrom,
           dateTo,
-          itemNumber: filterItemNum || undefined,
-          promoName: filterPromoName || undefined,
+          itemNumbers: filterItemNumbers.length > 0 ? filterItemNumbers : undefined,
+          itemNumber: filterItemNumbers.length === 1 ? filterItemNumbers[0] : undefined,
+          promoName: filterPromoNames.length === 1 ? filterPromoNames[0] : undefined,
         }),
       });
 
@@ -475,8 +727,10 @@ export function PromotionsReport() {
         locationName: selectedLocation,
         dateFrom,
         dateTo,
-        itemNumber: filterItemNum || null,
-        promoName: filterPromoName || null,
+        itemNumbers: filterItemNumbers,
+        promoNames: filterPromoNames,
+        itemNumber: filterItemNumbers.length === 1 ? filterItemNumbers[0] : null,
+        promoName: filterPromoNames.length === 1 ? filterPromoNames[0] : null,
       });
     } catch (err) {
       setError((err as Error).message);
@@ -1250,19 +1504,19 @@ export function PromotionsReport() {
             </div>
           </div>
 
-          {/* 2. Promotion Name Filter (from dbo.dts_object WHERE majorgroup = 'Promotion') */}
+          {/* 2. Multi-Select Promotion Name Filter (from dbo.dts_object WHERE majorgroup = 'Promotion') */}
           <div className="menuitem-filter-group menuitem-filter-store promo-catalog-filter">
             <label htmlFor="promotions-object-select" className="menuitem-filter-label">
               Promotion Name
             </label>
             <div className="menuitem-input-with-icon">
               <Tag size={15} className="menuitem-input-left-icon" />
-              <PromotionCatalogSearchSelect
+              <PromotionCatalogMultiSelect
                 id="promotions-object-select"
                 inputClassName="form-select menuitem-filter-control"
                 catalog={promoCatalog}
-                value={selectedCatalogPromo}
-                onChange={setSelectedCatalogPromo}
+                value={selectedCatalogPromos}
+                onChange={setSelectedCatalogPromos}
                 disabled={loading}
               />
             </div>
@@ -1417,13 +1671,10 @@ export function PromotionsReport() {
                         : loadedFilters.locationName}
                     </strong>
                   </span>
-                  {loadedFilters.itemNumber && (
+                  {((loadedFilters.itemNumbers && loadedFilters.itemNumbers.length > 0) ||
+                    loadedFilters.itemNumber) && (
                     <span className="menuitem-meta-pill">
-                      Promo Filter:{' '}
-                      <strong>
-                        {loadedFilters.itemNumber}{' '}
-                        {loadedFilters.promoName ? `— ${loadedFilters.promoName}` : ''}
-                      </strong>
+                      Promo Filter: <strong>{formatPromoFilterLabel(loadedFilters)}</strong>
                     </span>
                   )}
                   <span className="menuitem-meta-pill">
@@ -1546,6 +1797,8 @@ export function PromotionsReport() {
                           dailyTrend,
                           filters: loadedFilters,
                           activeDrilldown,
+                          yoyData,
+                          hourlyData,
                         })
                       }
                       disabled={sortedFilteredRows.length === 0}
@@ -2829,7 +3082,62 @@ export function PromotionsReport() {
               )}
 
               {/* ===========================================================
-                  TIER 2: PER-STORE DISTRIBUTION & LOCATION SHARE BREAKDOWN
+                  TIER 2: YEAR-BY-YEAR COMPARISON & HOURLY PROMO PERFORMANCE
+                  Auto-loaded in parallel via dedicated non-blocking endpoints
+                  =========================================================== */}
+              <div className="promo-tier-section promo-tier-yoy-hourly">
+                <PromoYoYComparisonCard
+                  data={yoyData}
+                  loading={yoyLoading}
+                  error={yoyError}
+                  loadedFilters={loadedFilters}
+                  yearsBack={yoyYearsBack}
+                  onChangeYearsBack={handleChangeYoYYearsBack}
+                  mode={yoyMode}
+                  onChangeMode={setYoyMode}
+                  metric={yoyMetric}
+                  onChangeMetric={setYoyMetric}
+                  onRetry={() => {
+                    const activeItems =
+                      loadedFilters.itemNumbers ??
+                      (loadedFilters.itemNumber ? [loadedFilters.itemNumber] : []);
+                    void fetchYoYComparison({
+                      locationName: loadedFilters.locationName,
+                      dateFrom: loadedFilters.dateFrom,
+                      dateTo: loadedFilters.dateTo,
+                      itemNumbers: activeItems,
+                      yearsBack: yoyYearsBack,
+                    });
+                  }}
+                />
+
+                <PromoHourlyCard
+                  data={hourlyData}
+                  loading={hourlyLoading}
+                  error={hourlyError}
+                  loadedFilters={loadedFilters}
+                  rangeMode={hourlyRangeMode}
+                  onChangeRangeMode={setHourlyRangeMode}
+                  metric={hourlyMetric}
+                  onChangeMetric={setHourlyMetric}
+                  selectedPromoFilter={hourlyPromoFilter}
+                  onChangeSelectedPromoFilter={setHourlyPromoFilter}
+                  onRetry={() => {
+                    const activeItems =
+                      loadedFilters.itemNumbers ??
+                      (loadedFilters.itemNumber ? [loadedFilters.itemNumber] : []);
+                    void fetchHourlyProfile({
+                      locationName: loadedFilters.locationName,
+                      dateFrom: loadedFilters.dateFrom,
+                      dateTo: loadedFilters.dateTo,
+                      itemNumbers: activeItems,
+                    });
+                  }}
+                />
+              </div>
+
+              {/* ===========================================================
+                  TIER 3: PER-STORE DISTRIBUTION & LOCATION SHARE BREAKDOWN
                   =========================================================== */}
               <div className="promo-tier-section">
                 <div
@@ -2850,9 +3158,10 @@ export function PromotionsReport() {
                             <span className="menuitem-meta-pill">
                               {storeChartSeries.length} Active Store(s)
                             </span>
-                            {loadedFilters.promoName && (
+                            {((loadedFilters.itemNumbers && loadedFilters.itemNumbers.length > 0) ||
+                              loadedFilters.promoName) && (
                               <span className="menuitem-meta-pill">
-                                Promo: <strong>{loadedFilters.promoName}</strong>
+                                Promo: <strong>{formatPromoFilterLabel(loadedFilters)}</strong>
                               </span>
                             )}
                             {selectedStoreFilter && (
@@ -3570,10 +3879,11 @@ export function PromotionsReport() {
 }
 
 /**
- * Searchable combobox for selecting a Promotion from `dbo.dts_object WHERE majorgroup = 'Promotion'`
- * (includes an "ALL PROMOTIONS" option at the top).
+ * Searchable multi-select checkbox combobox for selecting Promotions from
+ * `dbo.dts_object WHERE majorgroup = 'Promotion'`.
+ * Empty selection (`[]`) represents ALL PROMOTIONS.
  */
-function PromotionCatalogSearchSelect({
+function PromotionCatalogMultiSelect({
   id,
   catalog,
   value,
@@ -3583,60 +3893,55 @@ function PromotionCatalogSearchSelect({
 }: {
   id: string;
   catalog: PromotionCatalogItem[];
-  value: string;
-  onChange: (itemNumber: string) => void;
+  value: string[];
+  onChange: (itemNumbers: string[]) => void;
   disabled?: boolean;
   inputClassName?: string;
 }) {
-  const options = useMemo<PromotionCatalogItem[]>(() => {
-    const allEntry: PromotionCatalogItem = {
-      itemNumber: 'ALL',
-      itemName: 'ALL PROMOTIONS (All Promo Items)',
-      majorGroup: 'Promotion',
-      familyGroup: 'All',
-    };
-    return [allEntry, ...catalog];
-  }, [catalog]);
+  const [query, setQuery] = useState<string>('');
+  const [isOpen, setIsOpen] = useState<boolean>(false);
 
-  const selectedOption = useMemo(
-    () => options.find((o) => o.itemNumber === value) ?? options[0] ?? null,
-    [options, value]
+  const wrapperRef = useRef<HTMLDivElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+
+  const selectedSet = useMemo(() => new Set(value), [value]);
+  const catalogMap = useMemo(
+    () => new Map(catalog.map((c) => [c.itemNumber, c])),
+    [catalog]
   );
 
-  const formatOptionLabel = (opt: PromotionCatalogItem) =>
-    opt.itemNumber === 'ALL'
-      ? opt.itemName
-      : `${opt.itemName} (#${opt.itemNumber})`;
-
-  const selectedLabel = selectedOption ? formatOptionLabel(selectedOption) : '';
-
-  const [query, setQuery] = useState<string>('');
-  const [isEditing, setIsEditing] = useState<boolean>(false);
-  const [isOpen, setIsOpen] = useState<boolean>(false);
-  const [highlightIndex, setHighlightIndex] = useState<number>(0);
-
-  const inputRef = useRef<HTMLInputElement>(null);
-  const listRef = useRef<HTMLUListElement>(null);
-  const wrapperRef = useRef<HTMLDivElement>(null);
+  const selectedItems = useMemo(
+    () =>
+      value.map(
+        (code) =>
+          catalogMap.get(code) ?? {
+            itemNumber: code,
+            itemName: `Promo #${code}`,
+            majorGroup: 'Promotion',
+            familyGroup: 'Promotion',
+          }
+      ),
+    [value, catalogMap]
+  );
 
   const trimmedQuery = query.trim().toLowerCase();
 
-  const filteredOptions = useMemo(() => {
-    if (!isEditing || !trimmedQuery) return options;
-    return options.filter(
+  const filteredCatalog = useMemo(() => {
+    if (!trimmedQuery) return catalog;
+    return catalog.filter(
       (o) =>
         o.itemNumber.toLowerCase().includes(trimmedQuery) ||
         o.itemName.toLowerCase().includes(trimmedQuery) ||
         o.familyGroup.toLowerCase().includes(trimmedQuery)
     );
-  }, [options, isEditing, trimmedQuery]);
+  }, [catalog, trimmedQuery]);
 
+  // Close when clicking outside
   useEffect(() => {
     if (!isOpen) return;
     const handleMouseDown = (e: MouseEvent) => {
       if (wrapperRef.current && !wrapperRef.current.contains(e.target as Node)) {
         setIsOpen(false);
-        setIsEditing(false);
         setQuery('');
       }
     };
@@ -3644,128 +3949,1411 @@ function PromotionCatalogSearchSelect({
     return () => document.removeEventListener('mousedown', handleMouseDown);
   }, [isOpen]);
 
+  // Focus search input when opening
   useEffect(() => {
-    if (!isOpen || !listRef.current) return;
-    const el = listRef.current.children[highlightIndex] as HTMLElement | undefined;
-    el?.scrollIntoView({ block: 'nearest' });
-  }, [highlightIndex, isOpen]);
+    if (isOpen) {
+      requestAnimationFrame(() => searchInputRef.current?.focus());
+    }
+  }, [isOpen]);
 
-  const commitOption = (opt: PromotionCatalogItem, keepFocus = true) => {
-    onChange(opt.itemNumber);
-    setIsEditing(false);
-    setIsOpen(false);
-    setQuery('');
-    if (keepFocus) {
-      requestAnimationFrame(() => inputRef.current?.select());
+  const toggleItem = (itemNumber: string) => {
+    if (selectedSet.has(itemNumber)) {
+      onChange(value.filter((code) => code !== itemNumber));
+    } else {
+      onChange([...value, itemNumber]);
     }
   };
 
-  const handleKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
-    if (e.key === 'ArrowDown') {
+  const handleSelectFiltered = () => {
+    if (filteredCatalog.length === 0) return;
+    const next = new Set(value);
+    for (const item of filteredCatalog) {
+      next.add(item.itemNumber);
+    }
+    onChange(Array.from(next));
+  };
+
+  const handleClearAll = () => {
+    onChange([]);
+  };
+
+  const handleKeyDown = (e: KeyboardEvent<HTMLElement>) => {
+    if (e.key === 'Escape') {
       e.preventDefault();
-      if (!isOpen) {
-        setIsOpen(true);
-        return;
-      }
-      setHighlightIndex((i) => Math.min(i + 1, Math.max(filteredOptions.length - 1, 0)));
-    } else if (e.key === 'ArrowUp') {
-      e.preventDefault();
-      setHighlightIndex((i) => Math.max(i - 1, 0));
-    } else if (e.key === 'Enter') {
-      if (isOpen && filteredOptions[highlightIndex]) {
-        e.preventDefault();
-        commitOption(filteredOptions[highlightIndex]);
-      }
-    } else if (e.key === 'Escape') {
       setIsOpen(false);
-      setIsEditing(false);
       setQuery('');
-    } else if (e.key === 'Tab') {
-      if (isEditing && trimmedQuery && filteredOptions[highlightIndex]) {
-        commitOption(filteredOptions[highlightIndex], false);
-      } else {
-        setIsOpen(false);
-        setIsEditing(false);
-        setQuery('');
-      }
     }
   };
 
-  const openList = () => {
-    if (disabled) return;
-    setIsOpen(true);
-    const idx = options.findIndex((o) => o.itemNumber === value);
-    setHighlightIndex(idx >= 0 ? idx : 0);
-  };
+  const summaryLabel =
+    value.length === 0
+      ? 'ALL PROMOTIONS (All Promo Items)'
+      : value.length === 1
+      ? `${selectedItems[0]?.itemName ?? value[0]} (#${value[0]})`
+      : `${value.length} Promotions Selected`;
 
-  const displayValue = isEditing ? query : selectedLabel;
   const listboxId = `${id}-listbox`;
 
   return (
-    <div className="store-search-select" ref={wrapperRef}>
-      <input
-        ref={inputRef}
-        id={id}
-        type="text"
-        role="combobox"
-        aria-expanded={isOpen}
-        aria-controls={listboxId}
-        aria-autocomplete="list"
-        autoComplete="off"
-        spellCheck={false}
-        className={`${inputClassName} store-search-input`}
-        value={displayValue}
-        placeholder="Search promo name or item # from dts_object..."
-        disabled={disabled}
-        onFocus={(e) => {
-          e.target.select();
-          openList();
-        }}
-        onClick={openList}
-        onChange={(e) => {
-          setQuery(e.target.value);
-          setIsEditing(true);
-          setIsOpen(true);
-          setHighlightIndex(0);
-        }}
-        onKeyDown={handleKeyDown}
-      />
+    <div
+      className="store-search-select promo-multiselect"
+      ref={wrapperRef}
+      onKeyDown={handleKeyDown}
+    >
+      <div className="promo-multiselect-trigger-wrap">
+        <button
+          id={id}
+          type="button"
+          role="combobox"
+          aria-expanded={isOpen}
+          aria-controls={listboxId}
+          aria-haspopup="listbox"
+          disabled={disabled}
+          className={`${inputClassName} promo-multiselect-trigger ${
+            value.length > 0 ? 'has-selection' : ''
+          }`}
+          onClick={() => !disabled && setIsOpen((prev) => !prev)}
+          title={
+            value.length > 1
+              ? selectedItems.map((i) => `${i.itemName} (#${i.itemNumber})`).join(', ')
+              : summaryLabel
+          }
+        >
+          <span className="promo-multiselect-summary text-truncate">{summaryLabel}</span>
+          <span className="promo-multiselect-indicators">
+            {value.length > 1 && (
+              <span className="promo-multiselect-count-badge">{value.length}</span>
+            )}
+            <ChevronDown
+              size={14}
+              className={`promo-multiselect-chevron ${isOpen ? 'is-open' : ''}`}
+              aria-hidden="true"
+            />
+          </span>
+        </button>
+
+        {value.length > 0 && !disabled && (
+          <button
+            type="button"
+            className="promo-multiselect-inline-clear"
+            onClick={(e) => {
+              e.stopPropagation();
+              handleClearAll();
+            }}
+            title="Reset to ALL PROMOTIONS"
+            aria-label="Clear selected promotions"
+          >
+            <X size={13} />
+          </button>
+        )}
+      </div>
 
       {isOpen && (
-        <ul className="store-search-menu" role="listbox" id={listboxId} ref={listRef}>
-          {filteredOptions.length === 0 ? (
-            <li className="store-search-empty">
-              No promotion matches “{query.trim()}”
-            </li>
-          ) : (
-            filteredOptions.map((opt, idx) => {
-              const isSelected = opt.itemNumber === value;
-              const isHighlighted = idx === highlightIndex;
-              return (
-                <li
-                  key={`${opt.itemNumber}-${idx}`}
-                  role="option"
-                  aria-selected={isSelected}
-                  className={`store-search-option ${isHighlighted ? 'highlighted' : ''} ${
-                    isSelected ? 'selected' : ''
-                  }`}
-                  onMouseEnter={() => setHighlightIndex(idx)}
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    commitOption(opt);
-                  }}
-                >
-                  <span className="store-search-option-code">
-                    {opt.itemNumber === 'ALL' ? 'ALL' : opt.itemNumber}
+        <div className="promo-multiselect-dropdown" id={listboxId}>
+          {/* Search Bar */}
+          <div className="promo-multiselect-search-row">
+            <Search size={14} className="promo-multiselect-search-icon" aria-hidden="true" />
+            <input
+              ref={searchInputRef}
+              type="text"
+              className="form-control form-control-sm promo-multiselect-search-input"
+              placeholder="Search promo name or item #..."
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              aria-label="Search promotions"
+            />
+            {query && (
+              <button
+                type="button"
+                className="promo-multiselect-search-clear"
+                onClick={() => setQuery('')}
+                aria-label="Clear search query"
+              >
+                <X size={12} />
+              </button>
+            )}
+          </div>
+
+          {/* Quick Actions */}
+          <div className="promo-multiselect-actions">
+            <button
+              type="button"
+              className={`promo-multiselect-action-btn ${value.length === 0 ? 'is-active' : ''}`}
+              onClick={handleClearAll}
+            >
+              All Promos
+            </button>
+            {trimmedQuery && filteredCatalog.length > 0 && (
+              <button
+                type="button"
+                className="promo-multiselect-action-btn"
+                onClick={handleSelectFiltered}
+              >
+                Select Matching ({filteredCatalog.length})
+              </button>
+            )}
+            {value.length > 0 && (
+              <button
+                type="button"
+                className="promo-multiselect-action-btn text-danger ms-auto"
+                onClick={handleClearAll}
+              >
+                Clear ({value.length})
+              </button>
+            )}
+          </div>
+
+          {/* Removable Selected Chips inside Dropdown */}
+          {selectedItems.length > 0 && (
+            <div className="promo-multiselect-chips" aria-label="Selected promotions">
+              {selectedItems.map((item) => (
+                <span key={item.itemNumber} className="promo-multiselect-chip">
+                  <span className="promo-multiselect-chip-text" title={item.itemName}>
+                    {item.itemName}
                   </span>
-                  <span className="store-search-option-label">
-                    {opt.itemName}
-                  </span>
-                </li>
-              );
-            })
+                  <button
+                    type="button"
+                    className="promo-multiselect-chip-remove"
+                    onClick={() => toggleItem(item.itemNumber)}
+                    aria-label={`Remove ${item.itemName}`}
+                  >
+                    <X size={11} />
+                  </button>
+                </span>
+              ))}
+            </div>
           )}
-        </ul>
+
+          {/* Checkbox List */}
+          <ul className="promo-multiselect-list" role="listbox" aria-multiselectable="true">
+            {!trimmedQuery && (
+              <li
+                role="option"
+                aria-selected={value.length === 0}
+                className={`promo-multiselect-option promo-multiselect-all-opt ${
+                  value.length === 0 ? 'selected' : ''
+                }`}
+                onClick={handleClearAll}
+              >
+                <span className={`promo-multiselect-checkbox ${value.length === 0 ? 'checked' : ''}`}>
+                  {value.length === 0 && <Check size={11} strokeWidth={3} />}
+                </span>
+                <span className="store-search-option-code">ALL</span>
+                <span className="store-search-option-label">
+                  ALL PROMOTIONS (All Promo Items)
+                </span>
+              </li>
+            )}
+
+            {filteredCatalog.length === 0 ? (
+              <li className="store-search-empty">
+                No promotion matches “{query.trim()}”
+              </li>
+            ) : (
+              filteredCatalog.map((opt) => {
+                const isSelected = selectedSet.has(opt.itemNumber);
+                return (
+                  <li
+                    key={opt.itemNumber}
+                    role="option"
+                    aria-selected={isSelected}
+                    className={`promo-multiselect-option ${isSelected ? 'selected' : ''}`}
+                    onClick={() => toggleItem(opt.itemNumber)}
+                  >
+                    <span className={`promo-multiselect-checkbox ${isSelected ? 'checked' : ''}`}>
+                      {isSelected && <Check size={11} strokeWidth={3} />}
+                    </span>
+                    <span className="store-search-option-code">{opt.itemNumber}</span>
+                    <span className="store-search-option-label">{opt.itemName}</span>
+                  </li>
+                );
+              })
+            )}
+          </ul>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/**
+ * Year-by-Year Same-Period Promotion Comparison Card (General Combined & Specific Per-Promo).
+ */
+function PromoYoYComparisonCard({
+  data,
+  loading,
+  error,
+  loadedFilters,
+  yearsBack,
+  onChangeYearsBack,
+  mode,
+  onChangeMode,
+  metric,
+  onChangeMetric,
+  onRetry,
+}: {
+  data: PromotionYoYResponse | null;
+  loading: boolean;
+  error: string | null;
+  loadedFilters: PromotionFilterMeta;
+  yearsBack: YoYYearsBack;
+  onChangeYearsBack: (years: YoYYearsBack) => void;
+  mode: YoYMode;
+  onChangeMode: (mode: YoYMode) => void;
+  metric: ExtendedMetricMode;
+  onChangeMetric: (metric: ExtendedMetricMode) => void;
+  onRetry: () => void;
+}) {
+  const [hoveredYearIdx, setHoveredYearIdx] = useState<number | null>(null);
+  const [specificSearch, setSpecificSearch] = useState<string>('');
+  const [showAllSpecific, setShowAllSpecific] = useState<boolean>(false);
+
+  const years = data?.years ?? [];
+  const latestYear = years.length > 0 ? years[years.length - 1] : null;
+  const prevYear = years.length >= 2 ? years[years.length - 2] : null;
+
+  const getYearVal = (yr: { amt: number; qty: number; checkCount: number }) =>
+    metric === 'amt' ? yr.amt : metric === 'checks' ? yr.checkCount : yr.qty;
+
+  const yoyStats = useMemo(() => {
+    if (years.length === 0) {
+      return {
+        axisMax: 100,
+        ticks: [100, 75, 50, 25, 0],
+        bestYear: null as (typeof years)[number] | null,
+        latestVal: 0,
+        prevVal: 0,
+        delta: 0,
+        growthPct: null as number | null,
+      };
+    }
+
+    let maxVal = 0;
+    let bestYear = years[0];
+    for (const yr of years) {
+      const val = getYearVal(yr);
+      if (val >= maxVal) {
+        maxVal = val;
+        bestYear = yr;
+      }
+    }
+    const { axisMax, ticks } = computeNiceAxisScale(maxVal);
+    const latestVal = latestYear ? getYearVal(latestYear) : 0;
+    const prevVal = prevYear ? getYearVal(prevYear) : 0;
+    const delta = latestVal - prevVal;
+    const growthPct =
+      prevYear && Math.abs(prevVal) >= 0.005 ? (delta / Math.abs(prevVal)) * 100 : null;
+
+    return { axisMax, ticks, bestYear, latestVal, prevVal, delta, growthPct };
+  }, [years, latestYear, prevYear, metric]);
+
+  const filteredSpecificPromos = useMemo(() => {
+    const list = data?.byPromo ?? [];
+    const q = specificSearch.trim().toLowerCase();
+    const matched = q
+      ? list.filter(
+          (p) =>
+            p.itemName.toLowerCase().includes(q) || p.itemNumber.toLowerCase().includes(q)
+        )
+      : list;
+    return matched;
+  }, [data, specificSearch]);
+
+  const visibleSpecificPromos = showAllSpecific
+    ? filteredSpecificPromos
+    : filteredSpecificPromos.slice(0, 8);
+
+  const specificChartMax = useMemo(() => {
+    let maxVal = 0;
+    for (const p of visibleSpecificPromos) {
+      for (const yr of years) {
+        const m = p.yearly[yr.year];
+        if (!m) continue;
+        const val = getYearVal(m);
+        if (val > maxVal) maxVal = val;
+      }
+    }
+    return maxVal > 0 ? maxVal : 1;
+  }, [visibleSpecificPromos, years, metric]);
+
+  const samePeriodText = `${formatShortDate(loadedFilters.dateFrom)} – ${formatShortDate(
+    loadedFilters.dateTo
+  )}`;
+
+  const yearColorClasses = [
+    'promo-yoy-yr-color-0',
+    'promo-yoy-yr-color-1',
+    'promo-yoy-yr-color-2',
+    'promo-yoy-yr-color-3',
+    'promo-yoy-yr-color-4',
+  ];
+
+  return (
+    <div className="menuitem-flat-panel p-3 p-md-4 promo-yoy-card">
+      {/* Header & Controls */}
+      <div className="d-flex flex-column flex-xl-row align-items-xl-center justify-content-between gap-3 pb-3 mb-3 border-bottom">
+        <div>
+          <div className="d-flex align-items-center gap-2 flex-wrap">
+            <CalendarRange size={18} className="bom-charcoal-text" />
+            <h3 className="h6 fw-bold mb-0 bom-main-heading">
+              Year-by-Year Promotion Comparison
+            </h3>
+            <span className="menuitem-meta-pill">Same-Period: {samePeriodText}</span>
+            <span className="menuitem-meta-pill">
+              Scope: <strong>{formatPromoFilterLabel(loadedFilters)}</strong>
+            </span>
+          </div>
+        </div>
+
+        <div className="d-flex flex-wrap align-items-center gap-2">
+          {/* General vs Specific Toggle */}
+          <div className="btn-group btn-group-sm" role="group" aria-label="YoY Comparison Mode">
+            <button
+              type="button"
+              className={`btn ${
+                mode === 'general' ? 'menuitem-seg-btn-active' : 'menuitem-seg-btn'
+              }`}
+              onClick={() => onChangeMode('general')}
+            >
+              General (Combined)
+            </button>
+            <button
+              type="button"
+              className={`btn ${
+                mode === 'specific' ? 'menuitem-seg-btn-active' : 'menuitem-seg-btn'
+              }`}
+              onClick={() => onChangeMode('specific')}
+            >
+              Specific (Per Promo)
+            </button>
+          </div>
+
+          {/* Year Span Selector: 2Y / 3Y / 5Y */}
+          <div className="btn-group btn-group-sm" role="group" aria-label="Year Span">
+            {([2, 3, 5] as YoYYearsBack[]).map((span) => (
+              <button
+                key={span}
+                type="button"
+                className={`btn ${
+                  yearsBack === span ? 'menuitem-seg-btn-active' : 'menuitem-seg-btn'
+                }`}
+                onClick={() => onChangeYearsBack(span)}
+                disabled={loading}
+              >
+                {span}Y
+              </button>
+            ))}
+          </div>
+
+          {/* Metric Selector: AMT / Qty / Checks */}
+          <div className="btn-group btn-group-sm" role="group" aria-label="YoY Metric">
+            <button
+              type="button"
+              className={`btn ${
+                metric === 'amt' ? 'menuitem-seg-btn-active' : 'menuitem-seg-btn'
+              }`}
+              onClick={() => onChangeMetric('amt')}
+            >
+              Amount (₱)
+            </button>
+            <button
+              type="button"
+              className={`btn ${
+                metric === 'qty' ? 'menuitem-seg-btn-active' : 'menuitem-seg-btn'
+              }`}
+              onClick={() => onChangeMetric('qty')}
+            >
+              Qty
+            </button>
+            <button
+              type="button"
+              className={`btn ${
+                metric === 'checks' ? 'menuitem-seg-btn-active' : 'menuitem-seg-btn'
+              }`}
+              onClick={() => onChangeMetric('checks')}
+            >
+              Checks
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {data?.overlapWarning && (
+        <div className="alert alert-warning py-2 px-3 small mb-3 d-flex align-items-center gap-2 rounded-3">
+          <AlertTriangle size={15} className="flex-shrink-0" />
+          <span>{data.overlapWarning}</span>
+        </div>
+      )}
+
+      {loading && (
+        <div className="text-center py-5 text-secondary">
+          <span className="spinner-border spinner-border-sm text-primary me-2" role="status" />
+          Comparing {yearsBack}-year promotional performance for {samePeriodText}...
+        </div>
+      )}
+
+      {!loading && error && (
+        <div className="alert alert-danger py-2 px-3 small mb-0 d-flex align-items-center justify-content-between gap-2 rounded-3">
+          <span>{error}</span>
+          <button type="button" className="btn btn-sm btn-outline-danger" onClick={onRetry}>
+            Retry
+          </button>
+        </div>
+      )}
+
+      {!loading && !error && years.length > 0 && (
+        <>
+          {/* YoY Executive KPI Strip */}
+          <div className="promo-yoy-kpi-strip mb-3">
+            <div className="promo-yoy-kpi-item">
+              <span className="promo-yoy-kpi-label">
+                Latest Period ({latestYear?.periodLabel})
+              </span>
+              <span className="promo-yoy-kpi-value">
+                {formatMetricValue(yoyStats.latestVal, metric)}
+              </span>
+              <span className="promo-yoy-kpi-sub">
+                {latestYear?.dateFrom} to {latestYear?.dateTo}
+              </span>
+            </div>
+
+            <div className="promo-yoy-kpi-item">
+              <span className="promo-yoy-kpi-label">
+                YoY Variance vs {prevYear?.periodLabel ?? 'Prior Year'}
+              </span>
+              <div className="d-flex align-items-center gap-2 flex-wrap">
+                <span className="promo-yoy-kpi-value">
+                  {yoyStats.delta >= 0 ? '+' : '−'}
+                  {formatMetricValue(Math.abs(yoyStats.delta), metric)}
+                </span>
+                {yoyStats.growthPct !== null ? (
+                  <span
+                    className={`promo-yoy-delta-pill ${
+                      yoyStats.growthPct >= 0 ? 'is-positive' : 'is-negative'
+                    }`}
+                  >
+                    {yoyStats.growthPct >= 0 ? (
+                      <TrendingUp size={12} />
+                    ) : (
+                      <TrendingDown size={12} />
+                    )}
+                    <span>
+                      {yoyStats.growthPct >= 0 ? '+' : ''}
+                      {yoyStats.growthPct.toFixed(1)}%
+                    </span>
+                  </span>
+                ) : (
+                  <span className="promo-yoy-delta-pill is-neutral">No prior baseline</span>
+                )}
+              </div>
+              <span className="promo-yoy-kpi-sub">
+                Prior ({prevYear?.periodLabel ?? '—'}):{' '}
+                {formatMetricValue(yoyStats.prevVal, metric)}
+              </span>
+            </div>
+
+            <div className="promo-yoy-kpi-item">
+              <span className="promo-yoy-kpi-label">Best Year in {yearsBack}Y Span</span>
+              <span className="promo-yoy-kpi-value">
+                {yoyStats.bestYear ? yoyStats.bestYear.periodLabel : '—'}
+              </span>
+              <span className="promo-yoy-kpi-sub">
+                {yoyStats.bestYear
+                  ? formatMetricValue(getYearVal(yoyStats.bestYear), metric)
+                  : 'No data'}
+              </span>
+            </div>
+          </div>
+
+          {mode === 'general' ? (
+            /* GENERAL VIEW: Vertical Year Comparison Bar Chart + Summary Table */
+            <div className="promo-yoy-general-grid">
+              {/* Bar Chart */}
+              <div className="promo-yoy-chart-box">
+                <div className="menuitem-chart-stage">
+                  <div className="menuitem-chart-layout">
+                    <div className="menuitem-yaxis-col" aria-hidden="true">
+                      {yoyStats.ticks.map((tick, idx) => (
+                        <div key={idx} className="menuitem-yaxis-label">
+                          {formatAxisTick(tick, metric)}
+                        </div>
+                      ))}
+                    </div>
+
+                    <div className="menuitem-trend-bars-scroll">
+                      <div
+                        className="menuitem-plot-canvas"
+                        style={{ minWidth: `${Math.max(years.length * 88, 260)}px` }}
+                      >
+                        <div className="menuitem-gridlines-layer" aria-hidden="true">
+                          {yoyStats.ticks.map((_, idx) => (
+                            <div
+                              key={idx}
+                              className={`menuitem-gridline-row ${
+                                idx === yoyStats.ticks.length - 1 ? 'baseline' : ''
+                              }`}
+                            />
+                          ))}
+                        </div>
+
+                        <div className="menuitem-trend-bars-grid promo-yoy-bars">
+                          {years.map((yr, idx) => {
+                            const val = getYearVal(yr);
+                            const heightPct =
+                              yoyStats.axisMax > 0
+                                ? Math.min(
+                                    100,
+                                    Math.max((val / yoyStats.axisMax) * 100, val > 0 ? 4 : 0)
+                                  )
+                                : 0;
+                            const prev = idx > 0 ? years[idx - 1] : null;
+                            const prevVal = prev ? getYearVal(prev) : 0;
+                            const pctChange =
+                              prev && Math.abs(prevVal) >= 0.005
+                                ? ((val - prevVal) / Math.abs(prevVal)) * 100
+                                : null;
+                            const isLatest = idx === years.length - 1;
+                            const isHovered = hoveredYearIdx === idx;
+                            const tooltipAlignClass =
+                              idx === 0
+                                ? 'align-left'
+                                : idx === years.length - 1
+                                ? 'align-right'
+                                : 'align-center';
+
+                            return (
+                              <div
+                                key={yr.year}
+                                className={`menuitem-trend-bar-col promo-yoy-bar-col ${
+                                  isLatest ? 'is-peak' : ''
+                                } ${isHovered ? 'hovered' : ''}`}
+                                tabIndex={0}
+                                onMouseEnter={() => setHoveredYearIdx(idx)}
+                                onMouseLeave={() => setHoveredYearIdx(null)}
+                                onFocus={() => setHoveredYearIdx(idx)}
+                                onBlur={() => setHoveredYearIdx(null)}
+                              >
+                                {isHovered && (
+                                  <div
+                                    className={`menuitem-bar-floating-tooltip ${tooltipAlignClass}`}
+                                    role="tooltip"
+                                  >
+                                    <div className="menuitem-tooltip-header">
+                                      <span>{yr.periodLabel}</span>
+                                      {isLatest && (
+                                        <span className="menuitem-tooltip-peak-tag">
+                                          CURRENT
+                                        </span>
+                                      )}
+                                    </div>
+                                    <div className="menuitem-tooltip-row">
+                                      <span>Window</span>
+                                      <strong>
+                                        {yr.dateFrom} → {yr.dateTo}
+                                      </strong>
+                                    </div>
+                                    <div className="menuitem-tooltip-row">
+                                      <span>Qty Sold</span>
+                                      <strong>{formatQty(yr.qty)}</strong>
+                                    </div>
+                                    <div className="menuitem-tooltip-row">
+                                      <span>Guest Checks</span>
+                                      <strong>{yr.checkCount.toLocaleString('en-PH')}</strong>
+                                    </div>
+                                    <div className="menuitem-tooltip-row menuitem-tooltip-net">
+                                      <span>Amount</span>
+                                      <strong>₱{formatMoney(yr.amt)}</strong>
+                                    </div>
+                                  </div>
+                                )}
+
+                                <div className="menuitem-bar-plot-slot">
+                                  <div
+                                    className={`menuitem-trend-bar-fill ${
+                                      isLatest ? 'promo-yoy-bar-latest' : 'promo-yoy-bar-prior'
+                                    }`}
+                                    style={{ height: `${heightPct}%` }}
+                                  />
+                                </div>
+
+                                <div className="menuitem-trend-bar-label fw-bold">
+                                  {yr.periodLabel}
+                                </div>
+                                <div className="promo-yoy-bar-sub-meta">
+                                  {pctChange !== null ? (
+                                    <span
+                                      className={`promo-yoy-delta-pill compact ${
+                                        pctChange >= 0 ? 'is-positive' : 'is-negative'
+                                      }`}
+                                    >
+                                      {pctChange >= 0 ? '+' : ''}
+                                      {pctChange.toFixed(1)}%
+                                    </span>
+                                  ) : (
+                                    <span className="promo-yoy-baseline-tag">Base</span>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* Compact Yearly Summary Table */}
+              <div className="promo-yoy-table-box">
+                <div className="table-responsive">
+                  <table className="table align-middle mb-0 bom-data-table menuitem-summary-table promo-yoy-summary-table">
+                    <thead>
+                      <tr>
+                        <th>YEAR</th>
+                        <th>WINDOW</th>
+                        <th className="text-center">STORES</th>
+                        <th className="text-end">CHECKS</th>
+                        <th className="text-end">QTY</th>
+                        <th className="text-end">AMOUNT (₱)</th>
+                        <th className="text-end">YoY Δ%</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {years.map((yr, idx) => {
+                        const val = getYearVal(yr);
+                        const prev = idx > 0 ? years[idx - 1] : null;
+                        const prevVal = prev ? getYearVal(prev) : 0;
+                        const pctChange =
+                          prev && Math.abs(prevVal) >= 0.005
+                            ? ((val - prevVal) / Math.abs(prevVal)) * 100
+                            : null;
+                        const isLatest = idx === years.length - 1;
+                        return (
+                          <tr key={yr.year} className={isLatest ? 'promo-yoy-latest-row' : ''}>
+                            <td className="fw-bold bom-charcoal-text text-nowrap">
+                              <span>{yr.periodLabel}</span>
+                              {isLatest && (
+                                <span className="promo-compare-leader-badge ms-1">NOW</span>
+                              )}
+                            </td>
+                            <td className="menuitem-secondary-cell text-nowrap small">
+                              {yr.dateFrom} → {yr.dateTo}
+                            </td>
+                            <td className="text-center">
+                              <span className="menuitem-meta-pill">{yr.activeStoreCount}</span>
+                            </td>
+                            <td className="num-cell">{yr.checkCount.toLocaleString('en-PH')}</td>
+                            <td className="num-cell fw-semibold">{formatQty(yr.qty)}</td>
+                            <td className="num-cell fw-bold bom-charcoal-text">
+                              ₱{formatMoney(yr.amt)}
+                            </td>
+                            <td className="num-cell">
+                              {pctChange !== null ? (
+                                <span
+                                  className={`promo-yoy-delta-pill compact ${
+                                    pctChange >= 0 ? 'is-positive' : 'is-negative'
+                                  }`}
+                                >
+                                  {pctChange >= 0 ? '+' : ''}
+                                  {pctChange.toFixed(1)}%
+                                </span>
+                              ) : (
+                                <span className="menuitem-cell-zero">—</span>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          ) : (
+            /* SPECIFIC VIEW: Per-Promo Grouped Bar Visual + Year-by-Year Matrix Table */
+            <div className="d-flex flex-column gap-3">
+              {/* Legend & Search Controls */}
+              <div className="d-flex flex-wrap align-items-center justify-content-between gap-2">
+                <div className="d-flex flex-wrap align-items-center gap-3">
+                  {years.map((yr, idx) => (
+                    <span key={yr.year} className="promo-yoy-legend-item">
+                      <span
+                        className={`promo-yoy-legend-swatch ${
+                          yearColorClasses[idx % yearColorClasses.length]
+                        }`}
+                      />
+                      <span>{yr.periodLabel}</span>
+                    </span>
+                  ))}
+                </div>
+
+                <div className="d-flex flex-wrap align-items-center gap-2">
+                  <div className="menuitem-search-box">
+                    <Search size={13} className="menuitem-search-icon" />
+                    <input
+                      type="text"
+                      className="form-control form-control-sm menuitem-search-input"
+                      placeholder="Filter promo in YoY..."
+                      value={specificSearch}
+                      onChange={(e) => setSpecificSearch(e.target.value)}
+                    />
+                    {specificSearch && (
+                      <button
+                        type="button"
+                        className="menuitem-search-clear"
+                        onClick={() => setSpecificSearch('')}
+                        aria-label="Clear YoY promo filter"
+                      >
+                        <X size={12} />
+                      </button>
+                    )}
+                  </div>
+                  {filteredSpecificPromos.length > 8 && (
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-outline-secondary"
+                      onClick={() => setShowAllSpecific((curr) => !curr)}
+                    >
+                      {showAllSpecific
+                        ? 'Show Top 8'
+                        : `Show All (${filteredSpecificPromos.length})`}
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {visibleSpecificPromos.length === 0 ? (
+                <div className="text-center py-4 text-secondary small">
+                  No per-promotion records matched across the selected {yearsBack}-year span.
+                </div>
+              ) : (
+                <>
+                  {/* Grouped Horizontal Multi-Year Visual Comparison */}
+                  <div className="promo-yoy-specific-bars">
+                    {visibleSpecificPromos.slice(0, 8).map((promo) => {
+                      const growth =
+                        metric === 'amt'
+                          ? promo.amtGrowthPct
+                          : metric === 'checks'
+                          ? promo.checkGrowthPct
+                          : promo.qtyGrowthPct;
+                      return (
+                        <div key={promo.itemNumber} className="promo-yoy-specific-row">
+                          <div className="promo-yoy-specific-header">
+                            <div className="d-flex align-items-center gap-2 min-w-0">
+                              <span className="menuitem-code-badge">{promo.itemNumber}</span>
+                              <span
+                                className="fw-semibold bom-charcoal-text text-truncate"
+                                title={promo.itemName}
+                              >
+                                {promo.itemName}
+                              </span>
+                            </div>
+                            {growth !== null ? (
+                              <span
+                                className={`promo-yoy-delta-pill compact ${
+                                  growth >= 0 ? 'is-positive' : 'is-negative'
+                                }`}
+                              >
+                                {growth >= 0 ? '+' : ''}
+                                {growth.toFixed(1)}% YoY
+                              </span>
+                            ) : (
+                              <span className="promo-yoy-delta-pill compact is-neutral">
+                                New / No prior
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="promo-yoy-grouped-tracks">
+                            {years.map((yr, idx) => {
+                              const m = promo.yearly[yr.year] ?? {
+                                qty: 0,
+                                amt: 0,
+                                netSales: 0,
+                                checkCount: 0,
+                              };
+                              const val = getYearVal(m);
+                              const widthPct =
+                                specificChartMax > 0
+                                  ? Math.min(100, Math.max((val / specificChartMax) * 100, val > 0 ? 2 : 0))
+                                  : 0;
+                              return (
+                                <div key={yr.year} className="promo-yoy-grouped-track-row">
+                                  <span className="promo-yoy-track-year">{yr.periodLabel}</span>
+                                  <div className="promo-yoy-track-rail">
+                                    <div
+                                      className={`promo-yoy-track-fill ${
+                                        yearColorClasses[idx % yearColorClasses.length]
+                                      }`}
+                                      style={{ width: `${widthPct}%` }}
+                                    />
+                                  </div>
+                                  <span className="promo-yoy-track-val">
+                                    {formatMetricValue(val, metric)}
+                                  </span>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {/* Per-Promo Year-by-Year Matrix Table */}
+                  <div className="table-responsive rof-grid-scroll-container">
+                    <table className="table align-middle mb-0 bom-data-table menuitem-summary-table">
+                      <thead>
+                        <tr>
+                          <th style={{ width: '110px' }}>ITEM #</th>
+                          <th>PROMOTION NAME</th>
+                          {years.map((yr) => (
+                            <th key={yr.year} className="text-end">
+                              {yr.periodLabel}{' '}
+                              {metric === 'amt' ? '(₱)' : metric === 'checks' ? 'CHECKS' : 'QTY'}
+                            </th>
+                          ))}
+                          <th className="text-end">YoY Δ</th>
+                          <th className="text-end">YoY %</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {visibleSpecificPromos.map((promo) => {
+                          const latestVal =
+                            metric === 'amt'
+                              ? promo.latestAmt
+                              : metric === 'checks'
+                              ? promo.latestChecks
+                              : promo.latestQty;
+                          const prevVal =
+                            metric === 'amt'
+                              ? promo.prevAmt
+                              : metric === 'checks'
+                              ? promo.prevChecks
+                              : promo.prevQty;
+                          const delta = latestVal - prevVal;
+                          const growth =
+                            metric === 'amt'
+                              ? promo.amtGrowthPct
+                              : metric === 'checks'
+                              ? promo.checkGrowthPct
+                              : promo.qtyGrowthPct;
+
+                          return (
+                            <tr key={promo.itemNumber}>
+                              <td className="menuitem-code-cell text-nowrap">
+                                <span className="menuitem-code-badge">{promo.itemNumber}</span>
+                              </td>
+                              <td className="menuitem-name-cell fw-semibold">{promo.itemName}</td>
+                              {years.map((yr, idx) => {
+                                const m = promo.yearly[yr.year] ?? {
+                                  qty: 0,
+                                  amt: 0,
+                                  netSales: 0,
+                                  checkCount: 0,
+                                };
+                                const val = getYearVal(m);
+                                const isLatest = idx === years.length - 1;
+                                return (
+                                  <td
+                                    key={yr.year}
+                                    className={`num-cell ${
+                                      val === 0
+                                        ? 'menuitem-cell-zero'
+                                        : isLatest
+                                        ? 'fw-bold bom-charcoal-text'
+                                        : ''
+                                    }`}
+                                  >
+                                    {formatMetricValue(val, metric)}
+                                  </td>
+                                );
+                              })}
+                              <td className="num-cell fw-semibold">
+                                {prevYear ? (
+                                  <span
+                                    className={
+                                      delta > 0
+                                        ? 'promo-yoy-text-positive'
+                                        : delta < 0
+                                        ? 'promo-yoy-text-negative'
+                                        : 'menuitem-cell-zero'
+                                    }
+                                  >
+                                    {delta >= 0 ? '+' : '−'}
+                                    {formatMetricValue(Math.abs(delta), metric)}
+                                  </span>
+                                ) : (
+                                  '—'
+                                )}
+                              </td>
+                              <td className="num-cell">
+                                {growth !== null ? (
+                                  <span
+                                    className={`promo-yoy-delta-pill compact ${
+                                      growth >= 0 ? 'is-positive' : 'is-negative'
+                                    }`}
+                                  >
+                                    {growth >= 0 ? '+' : ''}
+                                    {growth.toFixed(1)}%
+                                  </span>
+                                ) : (
+                                  <span className="menuitem-cell-zero">—</span>
+                                )}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </>
+              )}
+            </div>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
+/**
+ * Hourly Promotion Performance Card (`DATEPART(HOUR, TRANSDATETIME)`).
+ * Supports Active Hours vs Full 24h, AMT / Qty / Guest Checks, and Combined vs individual selected promo isolation.
+ */
+function PromoHourlyCard({
+  data,
+  loading,
+  error,
+  loadedFilters,
+  rangeMode,
+  onChangeRangeMode,
+  metric,
+  onChangeMetric,
+  selectedPromoFilter,
+  onChangeSelectedPromoFilter,
+  onRetry,
+}: {
+  data: PromotionHourlyResponse | null;
+  loading: boolean;
+  error: string | null;
+  loadedFilters: PromotionFilterMeta;
+  rangeMode: HourlyRangeMode;
+  onChangeRangeMode: (mode: HourlyRangeMode) => void;
+  metric: ExtendedMetricMode;
+  onChangeMetric: (metric: ExtendedMetricMode) => void;
+  selectedPromoFilter: string;
+  onChangeSelectedPromoFilter: (itemNumber: string) => void;
+  onRetry: () => void;
+}) {
+  const [hoveredHour, setHoveredHour] = useState<number | null>(null);
+
+  const promoPills = useMemo(() => {
+    const list = data?.byPromo ?? [];
+    return list.slice(0, 10);
+  }, [data]);
+
+  // Active 24-hour dataset (either Combined or isolated promo)
+  const activeHourlyBuckets = useMemo<PromotionHourlyBucket[]>(() => {
+    if (!data || !data.supported) return [];
+    if (selectedPromoFilter === 'ALL') {
+      return data.hourly;
+    }
+    const found = data.byPromo.find((p) => p.itemNumber === selectedPromoFilter);
+    return found ? found.hourly : data.hourly;
+  }, [data, selectedPromoFilter]);
+
+  const getBucketVal = (b: PromotionHourlyBucket) =>
+    metric === 'amt' ? b.amt : metric === 'checks' ? b.checkCount : b.qty;
+
+  // Filtered hour slice for Active Hours vs Full 24h
+  const displayedBuckets = useMemo(() => {
+    if (activeHourlyBuckets.length === 0) return [];
+    if (rangeMode === 'full24') return activeHourlyBuckets;
+
+    let minHr = 23;
+    let maxHr = 0;
+    let hasAny = false;
+    for (const b of activeHourlyBuckets) {
+      if (b.amt > 0 || b.qty > 0 || b.checkCount > 0) {
+        hasAny = true;
+        if (b.hour < minHr) minHr = b.hour;
+        if (b.hour > maxHr) maxHr = b.hour;
+      }
+    }
+
+    if (!hasAny) {
+      // Default store hours 08:00 - 21:00 if no sales recorded
+      return activeHourlyBuckets.filter((b) => b.hour >= 8 && b.hour <= 21);
+    }
+
+    const paddedStart = Math.max(0, minHr - 1);
+    const paddedEnd = Math.min(23, maxHr + 1);
+    return activeHourlyBuckets.filter((b) => b.hour >= paddedStart && b.hour <= paddedEnd);
+  }, [activeHourlyBuckets, rangeMode]);
+
+  const hourlyStats = useMemo(() => {
+    if (activeHourlyBuckets.length === 0) {
+      return {
+        totalVal: 0,
+        activeHoursCount: 0,
+        peakHour: null as number | null,
+        peakVal: 0,
+        peakSharePct: 0,
+        rushStartHour: null as number | null,
+        rushVal: 0,
+        rushSharePct: 0,
+        axisMax: 100,
+        ticks: [100, 75, 50, 25, 0],
+      };
+    }
+
+    let totalVal = 0;
+    let activeHoursCount = 0;
+    let peakHour: number | null = null;
+    let peakVal = 0;
+
+    for (const b of activeHourlyBuckets) {
+      const val = getBucketVal(b);
+      totalVal += val;
+      if (val > 0) activeHoursCount += 1;
+      if (val > peakVal) {
+        peakVal = val;
+        peakHour = b.hour;
+      }
+    }
+
+    // Best contiguous 3-hour rush window
+    let rushStartHour: number | null = null;
+    let rushVal = 0;
+    for (let h = 0; h <= 21; h += 1) {
+      const sum3 =
+        getBucketVal(activeHourlyBuckets[h]) +
+        getBucketVal(activeHourlyBuckets[h + 1]) +
+        getBucketVal(activeHourlyBuckets[h + 2]);
+      if (sum3 > rushVal) {
+        rushVal = sum3;
+        rushStartHour = h;
+      }
+    }
+
+    const { axisMax, ticks } = computeNiceAxisScale(peakVal);
+
+    return {
+      totalVal,
+      activeHoursCount,
+      peakHour,
+      peakVal,
+      peakSharePct: totalVal > 0 ? (peakVal / totalVal) * 100 : 0,
+      rushStartHour,
+      rushVal,
+      rushSharePct: totalVal > 0 ? (rushVal / totalVal) * 100 : 0,
+      axisMax,
+      ticks,
+    };
+  }, [activeHourlyBuckets, metric]);
+
+  const rushWindowLabel =
+    hourlyStats.rushStartHour !== null
+      ? `${formatHourRange(hourlyStats.rushStartHour).split(' – ')[0]} – ${
+          formatHourRange(hourlyStats.rushStartHour + 2).split(' – ')[1]
+        }`
+      : '—';
+
+  return (
+    <div className="menuitem-flat-panel p-3 p-md-4 promo-hourly-card">
+      {/* Header & Controls */}
+      <div className="d-flex flex-column flex-xl-row align-items-xl-center justify-content-between gap-3 pb-3 mb-3 border-bottom">
+        <div>
+          <div className="d-flex align-items-center gap-2 flex-wrap">
+            <Clock size={18} className="bom-charcoal-text" />
+            <h3 className="h6 fw-bold mb-0 bom-main-heading">
+              Hourly Promotion Performance
+            </h3>
+            <span className="menuitem-meta-pill">
+              Scope: <strong>{formatPromoFilterLabel(loadedFilters)}</strong>
+            </span>
+          </div>
+
+        </div>
+
+        <div className="d-flex flex-wrap align-items-center gap-2">
+          {/* Active Hours vs Full 24h */}
+          <div className="btn-group btn-group-sm" role="group" aria-label="Hour Range">
+            <button
+              type="button"
+              className={`btn ${
+                rangeMode === 'active' ? 'menuitem-seg-btn-active' : 'menuitem-seg-btn'
+              }`}
+              onClick={() => onChangeRangeMode('active')}
+            >
+              Active Hours
+            </button>
+            <button
+              type="button"
+              className={`btn ${
+                rangeMode === 'full24' ? 'menuitem-seg-btn-active' : 'menuitem-seg-btn'
+              }`}
+              onClick={() => onChangeRangeMode('full24')}
+            >
+              Full 24h
+            </button>
+          </div>
+
+          {/* Metric Switcher */}
+          <div className="btn-group btn-group-sm" role="group" aria-label="Hourly Metric">
+            <button
+              type="button"
+              className={`btn ${
+                metric === 'amt' ? 'menuitem-seg-btn-active' : 'menuitem-seg-btn'
+              }`}
+              onClick={() => onChangeMetric('amt')}
+            >
+              Amount (₱)
+            </button>
+            <button
+              type="button"
+              className={`btn ${
+                metric === 'qty' ? 'menuitem-seg-btn-active' : 'menuitem-seg-btn'
+              }`}
+              onClick={() => onChangeMetric('qty')}
+            >
+              Qty
+            </button>
+            <button
+              type="button"
+              className={`btn ${
+                metric === 'checks' ? 'menuitem-seg-btn-active' : 'menuitem-seg-btn'
+              }`}
+              onClick={() => onChangeMetric('checks')}
+            >
+              Checks
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {loading && (
+        <div className="text-center py-5 text-secondary">
+          <span className="spinner-border spinner-border-sm text-primary me-2" role="status" />
+          Analyzing hourly promotion sales velocity...
+        </div>
+      )}
+
+      {!loading && error && (
+        <div className="alert alert-danger py-2 px-3 small mb-0 d-flex align-items-center justify-content-between gap-2 rounded-3">
+          <span>{error}</span>
+          <button type="button" className="btn btn-sm btn-outline-danger" onClick={onRetry}>
+            Retry
+          </button>
+        </div>
+      )}
+
+      {!loading && !error && data && !data.supported && (
+        <div className="alert alert-secondary py-2 px-3 small mb-0 rounded-3">
+          {data.reason || 'Hourly breakdown requires TRANSDATETIME data in dbo.dts_details.'}
+        </div>
+      )}
+
+      {!loading && !error && data && data.supported && (
+        <>
+          {/* Combined vs Individual Selected Promo Pill Strip */}
+          {promoPills.length > 1 && (
+            <div className="promo-hourly-pill-strip mb-3" role="tablist" aria-label="Isolate Promo Hourly Curve">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={selectedPromoFilter === 'ALL'}
+                className={`promo-hourly-pill ${selectedPromoFilter === 'ALL' ? 'is-active' : ''}`}
+                onClick={() => onChangeSelectedPromoFilter('ALL')}
+              >
+                All Selected (Combined)
+              </button>
+              {promoPills.map((p) => (
+                <button
+                  key={p.itemNumber}
+                  type="button"
+                  role="tab"
+                  aria-selected={selectedPromoFilter === p.itemNumber}
+                  className={`promo-hourly-pill ${
+                    selectedPromoFilter === p.itemNumber ? 'is-active' : ''
+                  }`}
+                  onClick={() => onChangeSelectedPromoFilter(p.itemNumber)}
+                  title={`${p.itemName} (#${p.itemNumber}) — ₱${formatMoney(p.totalAmt)}`}
+                >
+                  <span className="promo-hourly-pill-code">#{p.itemNumber}</span>
+                  <span className="promo-hourly-pill-name">{p.itemName}</span>
+                </button>
+              ))}
+            </div>
+          )}
+
+          {/* Peak Hour & Rush Window KPI Strip */}
+          <div className="promo-hourly-kpi-strip mb-3">
+            <div className="promo-yoy-kpi-item">
+              <span className="promo-yoy-kpi-label">Peak Hour</span>
+              <span className="promo-yoy-kpi-value">
+                {hourlyStats.peakHour !== null ? formatHourRange(hourlyStats.peakHour) : '—'}
+              </span>
+              <span className="promo-yoy-kpi-sub">
+                {formatMetricValue(hourlyStats.peakVal, metric)}
+              </span>
+            </div>
+
+            <div className="promo-yoy-kpi-item">
+              <span className="promo-yoy-kpi-label">Peak Share of Day</span>
+              <span className="promo-yoy-kpi-value">
+                {hourlyStats.peakSharePct.toFixed(1)}%
+              </span>
+              <span className="promo-yoy-kpi-sub">
+                of {formatMetricValue(hourlyStats.totalVal, metric)} total
+              </span>
+            </div>
+
+            <div className="promo-yoy-kpi-item">
+              <span className="promo-yoy-kpi-label">Top 3-Hour Rush Window</span>
+              <span className="promo-yoy-kpi-value">{rushWindowLabel}</span>
+              <span className="promo-yoy-kpi-sub">
+                {formatMetricValue(hourlyStats.rushVal, metric)} ({hourlyStats.rushSharePct.toFixed(1)}
+                % of day)
+              </span>
+            </div>
+
+            <div className="promo-yoy-kpi-item">
+              <span className="promo-yoy-kpi-label">Active Selling Hours</span>
+              <span className="promo-yoy-kpi-value">
+                {hourlyStats.activeHoursCount} / 24 hrs
+              </span>
+              <span className="promo-yoy-kpi-sub">
+                Showing {displayedBuckets.length} hour slot(s)
+              </span>
+            </div>
+          </div>
+
+          {/* Vertical Hourly Bar Chart */}
+          {hourlyStats.totalVal <= 0 ? (
+            <div className="text-center py-4 text-secondary small">
+              No timestamped promotion transactions recorded in the selected date range.
+            </div>
+          ) : (
+            <div className="menuitem-chart-stage">
+              <div className="menuitem-chart-layout">
+                <div className="menuitem-yaxis-col" aria-hidden="true">
+                  {hourlyStats.ticks.map((tick, idx) => (
+                    <div key={idx} className="menuitem-yaxis-label">
+                      {formatAxisTick(tick, metric)}
+                    </div>
+                  ))}
+                </div>
+
+                <div className="menuitem-trend-bars-scroll">
+                  <div
+                    className="menuitem-plot-canvas"
+                    style={{
+                      minWidth: `${Math.max(displayedBuckets.length * 44, 320)}px`,
+                    }}
+                  >
+                    <div className="menuitem-gridlines-layer" aria-hidden="true">
+                      {hourlyStats.ticks.map((_, idx) => (
+                        <div
+                          key={idx}
+                          className={`menuitem-gridline-row ${
+                            idx === hourlyStats.ticks.length - 1 ? 'baseline' : ''
+                          }`}
+                        />
+                      ))}
+                    </div>
+
+                    <div className="menuitem-trend-bars-grid promo-hourly-bars">
+                      {displayedBuckets.map((bucket, idx) => {
+                        const val = getBucketVal(bucket);
+                        const heightPct =
+                          hourlyStats.axisMax > 0
+                            ? Math.min(
+                                100,
+                                Math.max((val / hourlyStats.axisMax) * 100, val > 0 ? 4 : 0)
+                              )
+                            : 0;
+                        const sharePct =
+                          hourlyStats.totalVal > 0 ? (val / hourlyStats.totalVal) * 100 : 0;
+                        const isPeak =
+                          hourlyStats.peakHour !== null && bucket.hour === hourlyStats.peakHour;
+                        const isHovered = hoveredHour === bucket.hour;
+                        const tooltipAlignClass =
+                          idx <= 1
+                            ? 'align-left'
+                            : idx >= displayedBuckets.length - 2
+                            ? 'align-right'
+                            : 'align-center';
+
+                        return (
+                          <div
+                            key={bucket.hour}
+                            className={`menuitem-trend-bar-col promo-hourly-bar-col ${
+                              isPeak ? 'is-peak' : ''
+                            } ${isHovered ? 'hovered' : ''}`}
+                            tabIndex={0}
+                            onMouseEnter={() => setHoveredHour(bucket.hour)}
+                            onMouseLeave={() => setHoveredHour(null)}
+                            onFocus={() => setHoveredHour(bucket.hour)}
+                            onBlur={() => setHoveredHour(null)}
+                          >
+                            {isHovered && (
+                              <div
+                                className={`menuitem-bar-floating-tooltip ${tooltipAlignClass}`}
+                                role="tooltip"
+                              >
+                                <div className="menuitem-tooltip-header">
+                                  <span>{formatHourRange(bucket.hour)}</span>
+                                  {isPeak && (
+                                    <span className="menuitem-tooltip-peak-tag">PEAK</span>
+                                  )}
+                                </div>
+                                <div className="menuitem-tooltip-row">
+                                  <span>Qty Sold</span>
+                                  <strong>{formatQty(bucket.qty)}</strong>
+                                </div>
+                                <div className="menuitem-tooltip-row">
+                                  <span>Guest Checks</span>
+                                  <strong>{bucket.checkCount.toLocaleString('en-PH')}</strong>
+                                </div>
+                                <div className="menuitem-tooltip-row">
+                                  <span>Share of Day</span>
+                                  <strong>{sharePct.toFixed(1)}%</strong>
+                                </div>
+                                <div className="menuitem-tooltip-row menuitem-tooltip-net">
+                                  <span>Amount</span>
+                                  <strong>₱{formatMoney(bucket.amt)}</strong>
+                                </div>
+                              </div>
+                            )}
+
+                            <div className="menuitem-bar-plot-slot">
+                              <div
+                                className={`menuitem-trend-bar-fill ${
+                                  isPeak ? 'promo-hourly-bar-peak' : 'promo-hourly-bar-normal'
+                                }`}
+                                style={{ height: `${heightPct}%` }}
+                              />
+                            </div>
+
+                            <div
+                              className={`menuitem-trend-bar-label ${isPeak ? 'fw-bold' : ''}`}
+                              title={formatHourRange(bucket.hour)}
+                            >
+                              {formatHourShort(bucket.hour)}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+        </>
       )}
     </div>
   );
