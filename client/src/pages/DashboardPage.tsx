@@ -14,7 +14,7 @@ import {
   TrendingUp,
 } from 'lucide-react';
 import type { Page } from '../components/navigation/Sidebar';
-import { useAuth } from '../features/auth/AuthContext';
+import { hasModuleAccess, useAuth } from '../features/auth/AuthContext';
 
 interface DashboardPageProps {
   onNavigate: (page: Page) => void;
@@ -139,60 +139,83 @@ export function DashboardPage({ onNavigate }: DashboardPageProps) {
 
             <div className="card-body p-3">
               <div className="row g-2">
-                <div className="col-12 col-md-6">
-                  <QuickAction
-                    icon={<Calculator size={19} style={{ color: 'var(--brand-orange)' }} />}
-                    title="Theoretical BOM"
-                    description="Calculate raw-material needs"
-                    onClick={() => onNavigate('bom')}
-                    highlight
-                  />
-                </div>
+                {hasModuleAccess(user, 'bom') && (
+                  <div className="col-12 col-md-6">
+                    <QuickAction
+                      icon={<Calculator size={19} style={{ color: 'var(--brand-orange)' }} />}
+                      title="Theoretical BOM"
+                      description="Calculate raw-material needs"
+                      onClick={() => onNavigate('bom')}
+                      highlight
+                    />
+                  </div>
+                )}
 
-                <div className="col-12 col-md-6">
-                  <QuickAction
-                    icon={<TrendingUp size={19} className="text-secondary" />}
-                    title="System Sales"
-                    description="Sales summary & tender breakdown"
-                    onClick={() => onNavigate('system-sales')}
-                  />
-                </div>
+                {hasModuleAccess(user, 'system-sales') && (
+                  <div className="col-12 col-md-6">
+                    <QuickAction
+                      icon={<TrendingUp size={19} className="text-secondary" />}
+                      title="System Sales"
+                      description="Sales summary & tender breakdown"
+                      onClick={() => onNavigate('system-sales')}
+                    />
+                  </div>
+                )}
 
-                <div className="col-12 col-md-6">
-                  <QuickAction
-                    icon={<Banknote size={19} className="text-secondary" />}
-                    title="Deposit Monitoring"
-                    description="Review store deposits"
-                    onClick={() => onNavigate('deposit')}
-                  />
-                </div>
+                {hasModuleAccess(user, 'deposit') && (
+                  <div className="col-12 col-md-6">
+                    <QuickAction
+                      icon={<Banknote size={19} className="text-secondary" />}
+                      title="Deposit Monitoring"
+                      description="Review store deposits"
+                      onClick={() => onNavigate('deposit')}
+                    />
+                  </div>
+                )}
 
-                <div className="col-12 col-md-6">
-                  <QuickAction
-                    icon={<ReceiptText size={19} className="text-secondary" />}
-                    title="Menu Item Sales"
-                    description="Sales Type Matrix & Summary"
-                    onClick={() => onNavigate('menu-item')}
-                  />
-                </div>
+                {hasModuleAccess(user, 'menu-item') && (
+                  <div className="col-12 col-md-6">
+                    <QuickAction
+                      icon={<ReceiptText size={19} className="text-secondary" />}
+                      title="Menu Item Sales"
+                      description="Sales Type Matrix & Summary"
+                      onClick={() => onNavigate('menu-item')}
+                    />
+                  </div>
+                )}
 
-                <div className="col-12 col-md-6">
-                  <QuickAction
-                    icon={<Tag size={19} className="text-secondary" />}
-                    title="Promotion Monitoring"
-                    description="Track promos, receipt items & performance"
-                    onClick={() => onNavigate('promotions')}
-                  />
-                </div>
+                {hasModuleAccess(user, 'promotions') && (
+                  <div className="col-12 col-md-6">
+                    <QuickAction
+                      icon={<Tag size={19} className="text-secondary" />}
+                      title="Promotion Monitoring"
+                      description="Track promos, receipt items & performance"
+                      onClick={() => onNavigate('promotions')}
+                    />
+                  </div>
+                )}
 
-                <div className="col-12 col-md-6">
-                  <QuickAction
-                    icon={<Target size={19} className="text-secondary" />}
-                    title="Quarterly Sales Target"
-                    description="Suggest targets, category qty & YoY analytics"
-                    onClick={() => onNavigate('sales-target')}
-                  />
-                </div>
+                {hasModuleAccess(user, 'sales-target') && (
+                  <div className="col-12 col-md-6">
+                    <QuickAction
+                      icon={<Target size={19} className="text-secondary" />}
+                      title="Quarterly Sales Target"
+                      description="Suggest targets, category qty & YoY analytics"
+                      onClick={() => onNavigate('sales-target')}
+                    />
+                  </div>
+                )}
+
+                {user?.access === 'admin' && (
+                  <div className="col-12 col-md-6">
+                    <QuickAction
+                      icon={<ShieldCheck size={19} style={{ color: 'var(--brand-orange)' }} />}
+                      title="User Maintenance"
+                      description="Manage accounts & flexible module access"
+                      onClick={() => onNavigate('user-management')}
+                    />
+                  </div>
+                )}
               </div>
             </div>
           </div>

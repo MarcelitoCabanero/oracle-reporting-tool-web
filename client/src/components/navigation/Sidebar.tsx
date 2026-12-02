@@ -13,12 +13,14 @@ import {
   Menu,
   Moon,
   ReceiptText,
+  ShieldCheck,
   Sun,
   Tag,
   Target,
   WalletCards,
 } from 'lucide-react';
 import logo from '../../assets/jco-logo.png';
+import { hasModuleAccess, useAuth } from '../../features/auth/AuthContext';
 import { useDepositNotifications } from '../../features/deposit/DepositNotificationContext';
 
 export type Page =
@@ -32,7 +34,8 @@ export type Page =
   | 'sales-target'
   | 'tender-listing'
   | 'rof'
-  | 'deposit';
+  | 'deposit'
+  | 'user-management';
 
 export type Theme = 'light' | 'dark';
 
@@ -151,8 +154,17 @@ export function Sidebar({
   onLogout,
 }: SidebarProps) {
   const isDark = theme === 'dark';
+  const { user } = useAuth();
   const { canViewApprovalNotifications, counts } = useDepositNotifications();
   const depositPendingBadge = canViewApprovalNotifications ? counts.totalActionable : 0;
+
+  const canSee = (page: Page) => hasModuleAccess(user, page);
+  const isAdmin = user?.access === 'admin';
+
+  const showDashboardSection = canSee('dashboard') || canSee('finance-insight');
+  const showReportsSection = canSee('bom') || canSee('system-sales') || canSee('sales-target');
+  const showMarketingSection = canSee('promotions') || canSee('menu-item');
+  const showFinanceSection = canSee('rof') || canSee('deposit');
 
   return (
     <aside className={`app-sidebar bg-white border-end d-flex flex-column flex-shrink-0 ${collapsed ? 'collapsed' : ''}`}>
@@ -176,35 +188,76 @@ export function Sidebar({
       </div>
 
       <nav className="sidebar-nav-current flex-grow-1 overflow-auto py-3 px-2">
-        <SidebarSection title="DASHBOARD" collapsed={collapsed}>
-          <NavItem label="Dashboard" page="dashboard" icon={<LayoutDashboard size={18} />} activePage={activePage} collapsed={collapsed} onNavigate={onNavigate} />
-          <NavItem label="Finance Insight" page="finance-insight" icon={<BarChart3 size={18} />} activePage={activePage} collapsed={collapsed} onNavigate={onNavigate} />
-        </SidebarSection>
+        {showDashboardSection && (
+          <SidebarSection title="DASHBOARD" collapsed={collapsed}>
+            {canSee('dashboard') && (
+              <NavItem label="Dashboard" page="dashboard" icon={<LayoutDashboard size={18} />} activePage={activePage} collapsed={collapsed} onNavigate={onNavigate} />
+            )}
+            {canSee('finance-insight') && (
+              <NavItem label="Finance Insight" page="finance-insight" icon={<BarChart3 size={18} />} activePage={activePage} collapsed={collapsed} onNavigate={onNavigate} />
+            )}
+          </SidebarSection>
+        )}
 
-        <SidebarSection title="REPORTS" collapsed={collapsed}>
-          <NavItem label="Theoretical BOM" page="bom" icon={<Calculator size={18} />} activePage={activePage} collapsed={collapsed} onNavigate={onNavigate} />
-          <NavItem label="Hourly Sales" page="hourly-sales" icon={<Clock3 size={18} />} activePage={activePage} collapsed={collapsed} onNavigate={onNavigate} disabled />
-          <NavItem label="System Sales" page="system-sales" icon={<FileBarChart size={18} />} activePage={activePage} collapsed={collapsed} onNavigate={onNavigate} />
-          <NavItem label="Sales Target" page="sales-target" icon={<Target size={18} />} activePage={activePage} collapsed={collapsed} onNavigate={onNavigate} />
-        </SidebarSection>
+        {showReportsSection && (
+          <SidebarSection title="REPORTS" collapsed={collapsed}>
+            {canSee('bom') && (
+              <NavItem label="Theoretical BOM" page="bom" icon={<Calculator size={18} />} activePage={activePage} collapsed={collapsed} onNavigate={onNavigate} />
+            )}
+            {isAdmin && (
+              <NavItem label="Hourly Sales" page="hourly-sales" icon={<Clock3 size={18} />} activePage={activePage} collapsed={collapsed} onNavigate={onNavigate} disabled />
+            )}
+            {canSee('system-sales') && (
+              <NavItem label="System Sales" page="system-sales" icon={<FileBarChart size={18} />} activePage={activePage} collapsed={collapsed} onNavigate={onNavigate} />
+            )}
+            {canSee('sales-target') && (
+              <NavItem label="Sales Target" page="sales-target" icon={<Target size={18} />} activePage={activePage} collapsed={collapsed} onNavigate={onNavigate} />
+            )}
+          </SidebarSection>
+        )}
 
-        <SidebarSection title="MARKETING" collapsed={collapsed}>
-          <NavItem label="Promotions" page="promotions" icon={<Tag size={18} />} activePage={activePage} collapsed={collapsed} onNavigate={onNavigate} />
-          <NavItem label="Menu Item" page="menu-item" icon={<Menu size={18} />} activePage={activePage} collapsed={collapsed} onNavigate={onNavigate} />
-        </SidebarSection>
+        {showMarketingSection && (
+          <SidebarSection title="MARKETING" collapsed={collapsed}>
+            {canSee('promotions') && (
+              <NavItem label="Promotions" page="promotions" icon={<Tag size={18} />} activePage={activePage} collapsed={collapsed} onNavigate={onNavigate} />
+            )}
+            {canSee('menu-item') && (
+              <NavItem label="Menu Item" page="menu-item" icon={<Menu size={18} />} activePage={activePage} collapsed={collapsed} onNavigate={onNavigate} />
+            )}
+          </SidebarSection>
+        )}
 
-        <SidebarSection title="FINANCE" collapsed={collapsed}>
-          <NavItem label="ROF" page="rof" icon={<ReceiptText size={18} />} activePage={activePage} collapsed={collapsed} onNavigate={onNavigate} />
-          <NavItem
-            label="Deposit Monitoring"
-            page="deposit"
-            icon={<WalletCards size={18} />}
-            activePage={activePage}
-            collapsed={collapsed}
-            badgeCount={depositPendingBadge}
-            onNavigate={onNavigate}
-          />
-        </SidebarSection>
+        {showFinanceSection && (
+          <SidebarSection title="FINANCE" collapsed={collapsed}>
+            {canSee('rof') && (
+              <NavItem label="ROF" page="rof" icon={<ReceiptText size={18} />} activePage={activePage} collapsed={collapsed} onNavigate={onNavigate} />
+            )}
+            {canSee('deposit') && (
+              <NavItem
+                label="Deposit Monitoring"
+                page="deposit"
+                icon={<WalletCards size={18} />}
+                activePage={activePage}
+                collapsed={collapsed}
+                badgeCount={depositPendingBadge}
+                onNavigate={onNavigate}
+              />
+            )}
+          </SidebarSection>
+        )}
+
+        {isAdmin && (
+          <SidebarSection title="ADMINISTRATION" collapsed={collapsed}>
+            <NavItem
+              label="User Maintenance"
+              page="user-management"
+              icon={<ShieldCheck size={18} />}
+              activePage={activePage}
+              collapsed={collapsed}
+              onNavigate={onNavigate}
+            />
+          </SidebarSection>
+        )}
       </nav>
 
       <div className="border-top p-2">

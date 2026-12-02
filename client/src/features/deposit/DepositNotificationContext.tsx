@@ -7,7 +7,7 @@ import {
   useState,
   type ReactNode,
 } from 'react';
-import { useAuth } from '../auth/AuthContext';
+import { hasModuleAccess, useAuth } from '../auth/AuthContext';
 
 export type DepositThreadCategory =
   | 'PETTY_CASH'
@@ -146,8 +146,8 @@ export function DepositNotificationProvider({
 
   const canViewApprovalNotifications = useMemo(() => {
     const role = (user?.access ?? '').trim().toLowerCase();
-    return role === 'area manager' || role === 'admin';
-  }, [user?.access]);
+    return (role === 'area manager' || role === 'admin') && hasModuleAccess(user, 'deposit');
+  }, [user]);
 
   const [counts, setCounts] = useState<DepositNotificationCounts>({
     totalActionable: 0,

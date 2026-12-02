@@ -8,11 +8,44 @@ import {
   type ReactNode,
 } from 'react';
 
+export type ModuleKey =
+  | 'dashboard'
+  | 'finance-insight'
+  | 'bom'
+  | 'system-sales'
+  | 'sales-target'
+  | 'promotions'
+  | 'menu-item'
+  | 'rof'
+  | 'deposit';
+
+export const ALL_MODULE_KEYS: readonly ModuleKey[] = [
+  'dashboard',
+  'finance-insight',
+  'bom',
+  'system-sales',
+  'sales-target',
+  'promotions',
+  'menu-item',
+  'rof',
+  'deposit',
+] as const;
+
 export interface User {
   locationId: number;
   locationName: string;
   username: string;
   access: 'Area Manager' | 'Operation Manager' | 'Executive' | 'admin' | 'Department';
+  allowedModules?: ModuleKey[];
+}
+
+export function hasModuleAccess(user: User | null | undefined, page: string): boolean {
+  if (!user) return false;
+  if (page === 'user-management') return user.access === 'admin';
+  if (user.access === 'admin') return true;
+  if (page === 'hourly-sales' || page === 'tender-listing') return false;
+  if (!user.allowedModules) return true;
+  return user.allowedModules.includes(page as ModuleKey);
 }
 
 interface AuthContextType {

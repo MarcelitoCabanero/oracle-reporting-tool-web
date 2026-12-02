@@ -3,8 +3,11 @@ import {
   AlertTriangle,
   Bell,
   CheckCheck,
+  ChevronDown,
   Clock,
   FileWarning,
+  KeyRound,
+  LogOut,
   MessageSquareText,
   RefreshCw,
   Trash2,
@@ -23,6 +26,8 @@ interface TopHeaderProps {
   version?: string;
   userName?: string;
   userRole?: string;
+  onChangePassword?: () => void;
+  onLogout?: () => void;
 }
 
 type NotificationTab = 'all' | 'approvals' | 'deletes' | 'updates';
@@ -64,6 +69,8 @@ export function TopHeader({
   version = 'v0.1.0',
   userName = 'User',
   userRole = 'System User',
+  onChangePassword,
+  onLogout,
 }: TopHeaderProps) {
   const {
     canViewApprovalNotifications,
@@ -81,22 +88,29 @@ export function TopHeader({
   } = useDepositNotifications();
 
   const [open, setOpen] = useState(false);
+  const [userMenuOpen, setUserMenuOpen] = useState(false);
   const [activeTab, setActiveTab] = useState<NotificationTab>('all');
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const userMenuRef = useRef<HTMLDivElement | null>(null);
 
-  // Close popover on outside click or Escape key
+  // Close popovers on outside click or Escape key
   useEffect(() => {
-    if (!open) return;
+    if (!open && !userMenuOpen) return;
 
     function handleClickOutside(event: MouseEvent) {
-      if (containerRef.current && !containerRef.current.contains(event.target as Node)) {
+      const target = event.target as Node;
+      if (open && containerRef.current && !containerRef.current.contains(target)) {
         setOpen(false);
+      }
+      if (userMenuOpen && userMenuRef.current && !userMenuRef.current.contains(target)) {
+        setUserMenuOpen(false);
       }
     }
 
     function handleKeyDown(event: KeyboardEvent) {
       if (event.key === 'Escape') {
         setOpen(false);
+        setUserMenuOpen(false);
       }
     }
 
@@ -106,13 +120,24 @@ export function TopHeader({
       document.removeEventListener('mousedown', handleClickOutside);
       document.removeEventListener('keydown', handleKeyDown);
     };
-  }, [open]);
+  }, [open, userMenuOpen]);
 
   function handleToggleBell() {
     const nextOpen = !open;
     setOpen(nextOpen);
-    if (nextOpen && canViewApprovalNotifications) {
-      void refreshNotifications();
+    if (nextOpen) {
+      setUserMenuOpen(false);
+      if (canViewApprovalNotifications) {
+        void refreshNotifications();
+      }
+    }
+  }
+
+  function handleToggleUserMenu() {
+    const nextOpen = !userMenuOpen;
+    setUserMenuOpen(nextOpen);
+    if (nextOpen) {
+      setOpen(false);
     }
   }
 
@@ -505,19 +530,75 @@ export function TopHeader({
             )}
           </div>
 
-          <button
-            type="button"
-            className="btn header-user-button d-flex align-items-center gap-2 px-1 px-lg-2"
-            title={userName}
-          >
-            <span className="user-avatar d-flex align-items-center justify-content-center rounded-circle">
-              <UserRound size={17} />
-            </span>
-            <span className="d-none d-md-flex flex-column text-start lh-sm">
-              <span className="fw-semibold small">{userName}</span>
-              <small className="text-secondary">{userRole}</small>
-            </span>
-          </button>
+          <div className="position-relative" ref={userMenuRef}>
+            <button
+              type="button"
+              className={`btn header-user-button d-flex align-items-center gap-2 px-2 ${
+                userMenuOpen ? 'active' : ''
+              }`}
+              title={userName}
+              aria-haspopup="menu"
+              aria-expanded={userMenuOpen}
+              onClick={handleToggleUserMenu}
+            >
+              <span className="user-avatar d-flex align-items-center justify-content-center rounded-circle">
+                <UserRound size={17} />
+              </span>
+              <span className="d-none d-md-flex flex-column text-start lh-sm">
+                <span className="fw-semibold small">{userName}</span>
+                <small className="text-secondary">{userRole}</small>
+              </span>
+              <ChevronDown
+                size={14}
+                className={`header-user-chevron d-none d-md-inline-block ${userMenuOpen ? 'is-open' : ''}`}
+                aria-hidden="true"
+              />
+            </button>
+
+            {userMenuOpen && (
+              <div className="header-user-menu shadow-lg" role="menu" aria-label="Account menu">
+                <div className="header-user-menu-header">
+                  <div className="fw-semibold small text-truncate">{userName}</div>
+                  <div className="header-user-menu-role text-truncate">{userRole}</div>
+                </div>
+
+                <div className="header-user-menu-list">
+                  {onChangePassword && (
+                    <button
+                      type="button"
+                      className="header-user-menu-item"
+                      role="menuitem"
+                      onClick={() => {
+                        setUserMenuOpen(false);
+                        onChangePassword();
+                      }}
+                    >
+                      <KeyRound size={15} aria-hidden="true" />
+                      <span>Change Password</span>
+                    </button>
+                  )}
+
+                  {onLogout && (
+                    <>
+                      {onChangePassword && <div className="header-user-menu-divider" role="separator" />}
+                      <button
+                        type="button"
+                        className="header-user-menu-item is-danger"
+                        role="menuitem"
+                        onClick={() => {
+                          setUserMenuOpen(false);
+                          onLogout();
+                        }}
+                      >
+                        <LogOut size={15} aria-hidden="true" />
+                        <span>Sign Out</span>
+                      </button>
+                    </>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
         </div>
       </div>
     </header>

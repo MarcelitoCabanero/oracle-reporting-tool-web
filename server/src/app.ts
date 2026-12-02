@@ -6,6 +6,9 @@ import { fileURLToPath } from 'node:url';
 import { env } from './config/env.js';
 import { healthRouter } from './modules/health/health.routes.js';
 import { authRouter } from './modules/auth/auth.routes.js';
+import { adminRouter } from './modules/admin/admin.routes.js';
+import { requireAuth } from './modules/auth/auth.middleware.js';
+import { requireModuleAccess } from './modules/auth/moduleAccess.js';
 import { bomRouter } from './modules/bom/bom.routes.js';
 import { rofRouter } from './modules/rof/rof.routes.js';
 import { depositRouter } from './modules/deposit/deposit.routes.js';
@@ -38,14 +41,15 @@ app.get('/api', (_request, response) => {
 
 app.use('/api/health', healthRouter);
 app.use('/api/auth', authRouter);
-app.use('/api/reports/bom', bomRouter);
-app.use('/api/reports/rof', rofRouter);
-app.use('/api/reports/deposit', depositRouter);
-app.use('/api/reports/menu-item', menuItemRouter);
-app.use('/api/reports/system-sales', systemSalesRouter);
-app.use('/api/reports/promotions', promotionsRouter);
-app.use('/api/reports/sales-target', salesTargetRouter);
-app.use('/api/reports/finance-insight', financeInsightRouter);
+app.use('/api/admin', adminRouter);
+app.use('/api/reports/bom', requireAuth, requireModuleAccess('bom'), bomRouter);
+app.use('/api/reports/rof', requireAuth, requireModuleAccess('rof'), rofRouter);
+app.use('/api/reports/deposit', requireAuth, requireModuleAccess('deposit'), depositRouter);
+app.use('/api/reports/menu-item', requireAuth, requireModuleAccess('menu-item'), menuItemRouter);
+app.use('/api/reports/system-sales', requireAuth, requireModuleAccess('system-sales'), systemSalesRouter);
+app.use('/api/reports/promotions', requireAuth, requireModuleAccess('promotions'), promotionsRouter);
+app.use('/api/reports/sales-target', requireAuth, requireModuleAccess('sales-target'), salesTargetRouter);
+app.use('/api/reports/finance-insight', requireAuth, requireModuleAccess('finance-insight'), financeInsightRouter);
 
 // Serve built frontend static assets in production / Docker
 const clientDistCandidates = [

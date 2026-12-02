@@ -11,8 +11,9 @@ import { SystemSalesSummary } from '../features/systemsales/SystemSalesSummary';
 import { FinanceInsightDashboard } from '../features/financeinsight/FinanceInsightDashboard';
 import { PromotionsReport } from '../features/promotions/PromotionsReport';
 import { SalesTargetReport } from '../features/salestarget/SalesTargetReport';
+import { UserManagementPage } from '../features/admin/UserManagementPage';
 import { SessionTimeoutModal } from '../components/common/SessionTimeoutModal';
-import { useAuth } from '../features/auth/AuthContext';
+import { ALL_MODULE_KEYS, hasModuleAccess, useAuth } from '../features/auth/AuthContext';
 import type { Page, Theme } from '../components/navigation/Sidebar';
 import logo from '../assets/jco-logo.png';
 
@@ -31,6 +32,7 @@ const validPages: Page[] = [
   'tender-listing',
   'rof',
   'deposit',
+  'user-management',
 ];
 
 function getInitialTheme(): Theme {
@@ -70,10 +72,25 @@ export function App() {
   const { user, isLoading } = useAuth();
 
   function handleNavigate(nextPage: Page) {
+    if (!hasModuleAccess(user, nextPage)) return;
     setActivePage(nextPage);
     setVisitedPages((prev) => (prev[nextPage] ? prev : { ...prev, [nextPage]: true }));
     window.sessionStorage.setItem(activePageStorageKey, nextPage);
   }
+
+  // Ensure activePage is always permitted for the signed-in user
+  useEffect(() => {
+    if (!user) return;
+    if (hasModuleAccess(user, activePage)) return;
+
+    const preferredOrder: Page[] = ['bom', ...ALL_MODULE_KEYS, 'user-management'];
+    const fallback = preferredOrder.find((p) => hasModuleAccess(user, p));
+    if (fallback) {
+      setActivePage(fallback);
+      setVisitedPages((prev) => (prev[fallback] ? prev : { ...prev, [fallback]: true }));
+      window.sessionStorage.setItem(activePageStorageKey, fallback);
+    }
+  }, [user, activePage]);
 
   function changeTheme(nextTheme: Theme) {
     setTheme(nextTheme);
@@ -130,6 +147,10 @@ export function App() {
     }
   }
 
+  const canAccess = (page: Page) => hasModuleAccess(user, page);
+  const hasAnyAllowedModule =
+    user.access === 'admin' || ALL_MODULE_KEYS.some((key) => hasModuleAccess(user, key));
+
   return (
     <DepositNotificationProvider onNavigateToDeposit={() => handleNavigate('deposit')}>
       <AppLayout
@@ -138,62 +159,79 @@ export function App() {
         theme={theme}
         onThemeChange={changeTheme}
       >
-        {/* Keep active report modules mounted once visited so switching pages preserves state & scroll position */}
-        {(visitedPages.dashboard || activePage === 'dashboard') && (
-          <div style={{ display: activePage === 'dashboard' ? 'block' : 'none' }}>
-            <DashboardPage onNavigate={handleNavigate} />
+        {!hasAnyAllowedModule ? (
+          <div className="card border rounded-4 p-5 text-center shadow-sm mx-auto" style={{ maxWidth: 520 }}>
+            <h5 className="fw-bold mb-2">No Modules Assigned</h5>
+            <p className="text-secondary small mb-0">
+              Your account does not currently have any reporting modules enabled. Please contact an Administrator to request module access.
+            </p>
           </div>
-        )}
+        ) : (
+          <>
+            {/* Keep active report modules mounted once visited so switching pages preserves state & scroll position */}
+            {canAccess('dashboard') && (visitedPages.dashboard || activePage === 'dashboard') && (
+              <div style={{ display: activePage === 'dashboard' ? 'block' : 'none' }}>
+                <DashboardPage onNavigate={handleNavigate} />
+              </div>
+            )}
 
-        {(visitedPages.bom || activePage === 'bom') && (
-          <div style={{ display: activePage === 'bom' ? 'block' : 'none' }}>
-            <BomReport />
-          </div>
-        )}
+            {canAccess('bom') && (visitedPages.bom || activePage === 'bom') && (
+              <div style={{ display: activePage === 'bom' ? 'block' : 'none' }}>
+                <BomReport />
+              </div>
+            )}
 
-        {(visitedPages.rof || activePage === 'rof') && (
-          <div style={{ display: activePage === 'rof' ? 'block' : 'none' }}>
-            <RofReport />
-          </div>
-        )}
+            {canAccess('rof') && (visitedPages.rof || activePage === 'rof') && (
+              <div style={{ display: activePage === 'rof' ? 'block' : 'none' }}>
+                <RofReport />
+              </div>
+            )}
 
-        {(visitedPages.deposit || activePage === 'deposit') && (
-          <div style={{ display: activePage === 'deposit' ? 'block' : 'none' }}>
-            <DepositMonitoring />
-          </div>
-        )}
+            {canAccess('deposit') && (visitedPages.deposit || activePage === 'deposit') && (
+              <div style={{ display: activePage === 'deposit' ? 'block' : 'none' }}>
+                <DepositMonitoring />
+              </div>
+            )}
 
-        {(visitedPages['menu-item'] || activePage === 'menu-item') && (
-          <div style={{ display: activePage === 'menu-item' ? 'block' : 'none' }}>
-            <MenuItemReport />
-          </div>
-        )}
+            {canAccess('menu-item') && (visitedPages['menu-item'] || activePage === 'menu-item') && (
+              <div style={{ display: activePage === 'menu-item' ? 'block' : 'none' }}>
+                <MenuItemReport />
+              </div>
+            )}
 
-        {(visitedPages['system-sales'] || activePage === 'system-sales') && (
-          <div style={{ display: activePage === 'system-sales' ? 'block' : 'none' }}>
-            <SystemSalesSummary />
-          </div>
-        )}
+            {canAccess('system-sales') && (visitedPages['system-sales'] || activePage === 'system-sales') && (
+              <div style={{ display: activePage === 'system-sales' ? 'block' : 'none' }}>
+                <SystemSalesSummary />
+              </div>
+            )}
 
-        {(visitedPages.promotions || activePage === 'promotions') && (
-          <div style={{ display: activePage === 'promotions' ? 'block' : 'none' }}>
-            <PromotionsReport />
-          </div>
-        )}
+            {canAccess('promotions') && (visitedPages.promotions || activePage === 'promotions') && (
+              <div style={{ display: activePage === 'promotions' ? 'block' : 'none' }}>
+                <PromotionsReport />
+              </div>
+            )}
 
-        {(visitedPages['sales-target'] || activePage === 'sales-target') && (
-          <div style={{ display: activePage === 'sales-target' ? 'block' : 'none' }}>
-            <SalesTargetReport />
-          </div>
-        )}
+            {canAccess('sales-target') && (visitedPages['sales-target'] || activePage === 'sales-target') && (
+              <div style={{ display: activePage === 'sales-target' ? 'block' : 'none' }}>
+                <SalesTargetReport />
+              </div>
+            )}
 
-        {(visitedPages['finance-insight'] || activePage === 'finance-insight') && (
-          <div style={{ display: activePage === 'finance-insight' ? 'block' : 'none' }}>
-            <FinanceInsightDashboard />
-          </div>
-        )}
+            {canAccess('finance-insight') && (visitedPages['finance-insight'] || activePage === 'finance-insight') && (
+              <div style={{ display: activePage === 'finance-insight' ? 'block' : 'none' }}>
+                <FinanceInsightDashboard />
+              </div>
+            )}
 
-        {renderPlaceholderPage()}
+            {canAccess('user-management') && (visitedPages['user-management'] || activePage === 'user-management') && (
+              <div style={{ display: activePage === 'user-management' ? 'block' : 'none' }}>
+                <UserManagementPage />
+              </div>
+            )}
+
+            {renderPlaceholderPage()}
+          </>
+        )}
 
         {/* Inactivity Session Timeout Warning Modal */}
         <SessionTimeoutModal />

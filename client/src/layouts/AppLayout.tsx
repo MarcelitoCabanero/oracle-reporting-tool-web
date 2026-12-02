@@ -2,6 +2,7 @@ import { useState, type ReactNode } from 'react';
 import { Sidebar, type Page, type Theme } from '../components/navigation/Sidebar';
 import { TopHeader } from '../components/navigation/TopHeader';
 import { ConfirmDialog } from '../components/common/ConfirmDialog';
+import { ChangePasswordModal } from '../features/auth/ChangePasswordModal';
 import { useAuth } from '../features/auth/AuthContext';
 
 interface AppLayoutProps {
@@ -36,6 +37,8 @@ function getPageTitle(page: Page): string {
       return 'Remittance of Funds';
     case 'deposit':
       return 'Deposit Monitoring';
+    case 'user-management':
+      return 'User Maintenance & Access Control';
     default:
       return 'Oracle Reporting Tool';
   }
@@ -51,6 +54,7 @@ export function AppLayout({
   const { user, logout } = useAuth();
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [showLogoutDialog, setShowLogoutDialog] = useState(false);
+  const [showChangePasswordModal, setShowChangePasswordModal] = useState(false);
 
   return (
     <div className="app-layout">
@@ -70,12 +74,19 @@ export function AppLayout({
           version="v0.1.0"
           userName={user?.username}
           userRole={user?.access}
+          onChangePassword={() => setShowChangePasswordModal(true)}
+          onLogout={() => setShowLogoutDialog(true)}
         />
 
         <main className="main-content flex-grow-1 overflow-auto p-3 p-lg-4" style={{ background: 'var(--app-bg)' }}>
           {children}
         </main>
       </div>
+
+      <ChangePasswordModal
+        open={showChangePasswordModal}
+        onClose={() => setShowChangePasswordModal(false)}
+      />
 
       <ConfirmDialog
         open={showLogoutDialog}
