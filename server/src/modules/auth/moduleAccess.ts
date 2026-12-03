@@ -16,7 +16,7 @@ export type DashboardRole = (typeof DASHBOARD_ROLES)[number];
 export interface ModuleDefinition {
   key: ModuleKey;
   label: string;
-  section: 'Dashboard' | 'Reports' | 'Marketing' | 'Finance';
+  section: 'Dashboard' | 'Reports' | 'Marketing' | 'Finance' | 'Communications';
   description: string;
 }
 
@@ -74,6 +74,12 @@ export const MODULE_CATALOG = [
     label: 'Deposit Monitoring',
     section: 'Finance',
     description: 'Daily store deposits, deductions, and approval workflow',
+  },
+  {
+    key: 'announcements',
+    label: 'Announcements',
+    section: 'Communications',
+    description: 'Post and manage store-wide or targeted store announcements',
   },
 ] as const;
 

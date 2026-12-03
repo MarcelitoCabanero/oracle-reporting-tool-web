@@ -13,6 +13,17 @@ export interface MenuItemSalesTypeRow {
   salesType: string;
 }
 
+export interface MenuItemFocRow {
+  locationName: string;
+  orderTypeName: string;
+  itemNumber: string;
+  itemName: string;
+  qty: number;
+  grossAmount: number;
+  itemDiscount: number;
+  netSales: number;
+}
+
 export interface MenuItemMetrics {
   qty: number;
   grossAmount: number;
@@ -56,14 +67,52 @@ export interface MenuItemStoreTrendRow {
   netSales: number;
 }
 
+export type MenuItemDataSource = 'aggregate' | 'hybrid' | 'raw';
+
+export interface MenuItemHourlyBucket {
+  hour: number;
+  qty: number;
+  grossAmount: number;
+  itemDiscount: number;
+  netSales: number;
+}
+
+export interface MenuItemHourlyCategorySeries {
+  categoryCode: string;
+  categoryName: string;
+  totalNetSales: number;
+  totalQty: number;
+  totalGrossAmount: number;
+  sharePct: number;
+  peakHour: number | null;
+  hourly: MenuItemHourlyBucket[];
+}
+
+export interface MenuItemHourlyResponse {
+  supported: boolean;
+  reason?: string;
+  dataSource?: MenuItemDataSource;
+  filters?: MenuItemFilterMeta;
+  hourly: MenuItemHourlyBucket[];
+  byMajorGroup: Record<string, MenuItemHourlyBucket[]>;
+  categories?: MenuItemHourlyCategorySeries[];
+}
+
 export interface MenuItemFilterMeta {
   locationName: string;
   dateFrom: string;
   dateTo: string;
+  dataSource?: MenuItemDataSource;
 }
 
 function formatLocationLabel(locationName: string): string {
   return locationName === 'ALL' ? 'ALL STORES (Consolidated)' : locationName;
+}
+
+function formatHourSlotLabel(hour: number): string {
+  const h12 = hour % 12 === 0 ? 12 : hour % 12;
+  const suffix = hour < 12 ? 'AM' : 'PM';
+  return `${h12}:00 ${suffix}`;
 }
 
 function fmtMoney(val: number): string {
@@ -357,7 +406,8 @@ export function exportMenuItemSummaryToExcel(
   totals: MenuItemMetrics,
   filters: MenuItemFilterMeta,
   majorGroupFilter: string,
-  storeTrend?: MenuItemStoreTrendRow[]
+  storeTrend?: MenuItemStoreTrendRow[],
+  hourlyData?: MenuItemHourlyResponse | null
 ) {
   const wb = XLSX.utils.book_new();
   const totalNet = totals.netSales || 0;
@@ -505,6 +555,72 @@ export function exportMenuItemSummaryToExcel(
     XLSX.utils.book_append_sheet(wb, wsStores, 'Sales by Store');
   }
 
+  // Sheet 5 (Optional): Hourly Sold Trend
+  if (hourlyData && hourlyData.supported && hourlyData.hourly.length > 0) {
+    const activeHourly =
+      majorGroupFilter && hourlyData.byMajorGroup[majorGroupFilter]
+        ? hourlyData.byMajorGroup[majorGroupFilter]
+        : hourlyData.hourly;
+    const hourlyTotalNet = activeHourly.reduce((s, h) => s + h.netSales, 0);
+    const hourlySheetRows: Record<string, string | number>[] = activeHourly.map((h) => ({
+      'Hour Slot': formatHourSlotLabel(h.hour),
+      'Hour (24h)': `${String(h.hour).padStart(2, '0')}:00`,
+      Qty: round2(h.qty),
+      'Amt Total (Gross)': round2(h.grossAmount),
+      'Item Discount': round2(h.itemDiscount),
+      'Net Sales': round2(h.netSales),
+      '% of Day': `${(hourlyTotalNet > 0 ? (h.netSales / hourlyTotalNet) * 100 : 0).toFixed(2)}%`,
+    }));
+
+    const wsHourly = XLSX.utils.json_to_sheet(hourlySheetRows);
+    wsHourly['!cols'] = [
+      { wch: 14 },
+      { wch: 12 },
+      { wch: 14 },
+      { wch: 18 },
+      { wch: 16 },
+      { wch: 18 },
+      { wch: 12 },
+    ];
+    XLSX.utils.book_append_sheet(wb, wsHourly, 'Hourly Sold Trend');
+
+    // Sheet 6 (Optional): Hourly Breakdown by Sales Target Category
+    const activeCats = (hourlyData.categories ?? []).filter(
+      (c) => c.totalNetSales > 0 || c.totalQty > 0
+    );
+    if (activeCats.length > 0) {
+      const catHourlyRows: Record<string, string | number>[] = [];
+      for (let hr = 0; hr < 24; hr += 1) {
+        const hourTotalNet = hourlyData.hourly[hr]?.netSales ?? 0;
+        const hourTotalQty = hourlyData.hourly[hr]?.qty ?? 0;
+        if (hourTotalNet === 0 && hourTotalQty === 0) continue;
+
+        const row: Record<string, string | number> = {
+          'Hour Slot': formatHourSlotLabel(hr),
+        };
+        for (const cat of activeCats) {
+          const slot = cat.hourly[hr];
+          row[`${cat.categoryName} (Net ₱)`] = round2(slot?.netSales ?? 0);
+          row[`${cat.categoryName} (Qty)`] = round2(slot?.qty ?? 0);
+        }
+        row['TOTAL (Net ₱)'] = round2(hourTotalNet);
+        row['TOTAL (Qty)'] = round2(hourTotalQty);
+        catHourlyRows.push(row);
+      }
+
+      if (catHourlyRows.length > 0) {
+        const wsHourlyCat = XLSX.utils.json_to_sheet(catHourlyRows);
+        wsHourlyCat['!cols'] = [
+          { wch: 14 },
+          ...activeCats.flatMap(() => [{ wch: 16 }, { wch: 14 }]),
+          { wch: 16 },
+          { wch: 14 },
+        ];
+        XLSX.utils.book_append_sheet(wb, wsHourlyCat, 'Hourly by Category');
+      }
+    }
+  }
+
   const safeLoc = filters.locationName.replace(/[^a-zA-Z0-9_-]/g, '_');
   const filename = `MenuItem_Summary_${safeLoc}_${filters.dateFrom}_to_${filters.dateTo}.xlsx`;
   XLSX.writeFile(wb, filename);
@@ -613,5 +729,185 @@ export function exportMenuItemSummaryToPdf(
 
   const safeLoc = filters.locationName.replace(/[^a-zA-Z0-9_-]/g, '_');
   const filename = `MenuItem_Summary_${safeLoc}_${filters.dateFrom}_to_${filters.dateTo}.pdf`;
+  doc.save(filename);
+}
+
+
+/**
+ * Exports Menu Item by FOC (grouped by locationname, focused on Qty) to Excel (.xlsx)
+ */
+export function exportMenuItemFocToExcel(
+  rows: MenuItemFocRow[],
+  totals: MenuItemMetrics,
+  filters: MenuItemFilterMeta,
+  orderTypeFilterLabel: string
+) {
+  const wb = XLSX.utils.book_new();
+
+  // Sheet 1: FOC Items by Location
+  const detailRows: Record<string, string | number>[] = rows.map((r) => ({
+    'Store / Location': r.locationName,
+    'Order Type': r.orderTypeName,
+    'Item Number': r.itemNumber,
+    'Item Name': r.itemName,
+    Qty: round2(r.qty),
+  }));
+
+  if (rows.length > 0) {
+    detailRows.push({
+      'Store / Location': 'TOTAL',
+      'Order Type': orderTypeFilterLabel || 'All Marketing FOC Types',
+      'Item Number': `${rows.length} Record(s)`,
+      'Item Name': '',
+      Qty: round2(totals.qty),
+    });
+  }
+
+  const wsDetail = XLSX.utils.json_to_sheet(detailRows);
+  wsDetail['!cols'] = [{ wch: 22 }, { wch: 24 }, { wch: 15 }, { wch: 38 }, { wch: 14 }];
+  XLSX.utils.book_append_sheet(wb, wsDetail, 'FOC Items by Location');
+
+  // Sheet 2: FOC Summary by Store
+  const storeMap = new Map<string, { count: number; qty: number }>();
+  for (const r of rows) {
+    const curr = storeMap.get(r.locationName) ?? { count: 0, qty: 0 };
+    curr.count += 1;
+    curr.qty += r.qty;
+    storeMap.set(r.locationName, curr);
+  }
+  const storeSummaryRows: Record<string, string | number>[] = Array.from(storeMap.entries())
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([locationName, m]) => ({
+      'Store / Location': locationName,
+      'Item Rows': m.count,
+      'Total Qty': round2(m.qty),
+    }));
+
+  if (storeSummaryRows.length > 0) {
+    const wsStore = XLSX.utils.json_to_sheet(storeSummaryRows);
+    wsStore['!cols'] = [{ wch: 24 }, { wch: 14 }, { wch: 16 }];
+    XLSX.utils.book_append_sheet(wb, wsStore, 'FOC by Store');
+  }
+
+  // Sheet 3: FOC Summary by Order Type
+  const otMap = new Map<string, { count: number; qty: number }>();
+  for (const r of rows) {
+    const curr = otMap.get(r.orderTypeName) ?? { count: 0, qty: 0 };
+    curr.count += 1;
+    curr.qty += r.qty;
+    otMap.set(r.orderTypeName, curr);
+  }
+  const otSummaryRows: Record<string, string | number>[] = Array.from(otMap.entries())
+    .sort((a, b) => b[1].qty - a[1].qty)
+    .map(([orderTypeName, m]) => ({
+      'Order Type': orderTypeName,
+      'Item Rows': m.count,
+      'Total Qty': round2(m.qty),
+    }));
+
+  if (otSummaryRows.length > 0) {
+    const wsOrderType = XLSX.utils.json_to_sheet(otSummaryRows);
+    wsOrderType['!cols'] = [{ wch: 26 }, { wch: 14 }, { wch: 16 }];
+    XLSX.utils.book_append_sheet(wb, wsOrderType, 'FOC by Order Type');
+  }
+
+  const safeLoc = filters.locationName.replace(/[^a-zA-Z0-9_-]/g, '_');
+  const filename = `MenuItem_FOC_${safeLoc}_${filters.dateFrom}_to_${filters.dateTo}.xlsx`;
+  XLSX.writeFile(wb, filename);
+}
+
+/**
+ * Exports Menu Item by FOC (grouped by locationname, focused on Qty) to PDF (.pdf)
+ */
+export function exportMenuItemFocToPdf(
+  groupedByStore: Array<{
+    locationName: string;
+    rows: MenuItemFocRow[];
+    subtotal: MenuItemMetrics;
+  }>,
+  totals: MenuItemMetrics,
+  filters: MenuItemFilterMeta,
+  orderTypeFilterLabel: string
+) {
+  const doc = new jsPDF({ orientation: 'portrait', unit: 'pt', format: 'a4' });
+  const totalRowCount = groupedByStore.reduce((sum, g) => sum + g.rows.length, 0);
+
+  doc.setFontSize(15);
+  doc.setTextColor(31, 41, 55);
+  doc.text('Menu Item by FOC — Marketing FOC Report', 40, 40);
+
+  doc.setFontSize(9.5);
+  doc.setTextColor(100, 110, 130);
+  doc.text(
+    `Store: ${formatLocationLabel(filters.locationName)}   |   Period: ${filters.dateFrom} to ${
+      filters.dateTo
+    }`,
+    40,
+    57
+  );
+  doc.text(
+    `Revenue Center: FOC WASTE   |   Order Types: ${
+      orderTypeFilterLabel || 'All Marketing FOC Types'
+    }   |   Locations: ${groupedByStore.length}   |   Total Qty: ${fmtQty(totals.qty)}`,
+    40,
+    71
+  );
+
+  const body: string[][] = [];
+  const subtotalRowIndexes = new Set<number>();
+
+  for (const grp of groupedByStore) {
+    for (const r of grp.rows) {
+      body.push([r.locationName, r.orderTypeName, r.itemNumber, r.itemName, fmtQty(r.qty)]);
+    }
+    subtotalRowIndexes.add(body.length);
+    body.push([
+      `${grp.locationName} SUBTOTAL`,
+      `${grp.rows.length} Item(s)`,
+      '',
+      '',
+      fmtQty(grp.subtotal.qty),
+    ]);
+  }
+
+  if (totalRowCount > 0) {
+    body.push([
+      'GRAND TOTAL',
+      `${groupedByStore.length} Location(s)`,
+      `${totalRowCount} Row(s)`,
+      '',
+      fmtQty(totals.qty),
+    ]);
+  }
+
+  autoTable(doc, {
+    startY: 86,
+    head: [['Location Name', 'Order Type', 'Item Number', 'Item Name', 'Qty']],
+    body,
+    theme: 'grid',
+    headStyles: { fillColor: [31, 41, 55], textColor: 255, fontSize: 8.5, fontStyle: 'bold' },
+    bodyStyles: { fontSize: 8, textColor: [31, 41, 55] },
+    alternateRowStyles: { fillColor: [249, 250, 251] },
+    columnStyles: {
+      0: { cellWidth: 115, fontStyle: 'bold' },
+      1: { cellWidth: 120 },
+      2: { cellWidth: 72 },
+      4: { halign: 'right', cellWidth: 68, fontStyle: 'bold' },
+    },
+    margin: { left: 40, right: 40 },
+    didParseCell(data) {
+      if (data.section !== 'body') return;
+      if (data.row.index === body.length - 1) {
+        data.cell.styles.fontStyle = 'bold';
+        data.cell.styles.fillColor = [229, 231, 235];
+      } else if (subtotalRowIndexes.has(data.row.index)) {
+        data.cell.styles.fontStyle = 'bold';
+        data.cell.styles.fillColor = [243, 244, 246];
+      }
+    },
+  });
+
+  const safeLoc = filters.locationName.replace(/[^a-zA-Z0-9_-]/g, '_');
+  const filename = `MenuItem_FOC_${safeLoc}_${filters.dateFrom}_to_${filters.dateTo}.pdf`;
   doc.save(filename);
 }

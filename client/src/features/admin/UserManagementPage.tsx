@@ -23,7 +23,7 @@ type DashboardRole = User['access'];
 interface ModuleDefinition {
   key: ModuleKey;
   label: string;
-  section: 'Dashboard' | 'Reports' | 'Marketing' | 'Finance';
+  section: 'Dashboard' | 'Reports' | 'Marketing' | 'Finance' | 'Communications';
   description: string;
 }
 
@@ -61,6 +61,7 @@ const SECTION_ORDER: Array<ModuleDefinition['section']> = [
   'Reports',
   'Marketing',
   'Finance',
+  'Communications',
 ];
 
 function roleBadgeClass(role: DashboardRole): string {

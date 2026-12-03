@@ -14,3 +14,14 @@ Execute in order against `OracleDB`:
 ## Deposit Monitoring Approval & Backtracking Scripts
 
 4. `005_deposit_monitoring_approvals_threads.sql` — Adds Area Manager approval, deduction backtracking, and delete request columns to `dbo.dts_depo`, and creates `dbo.dts_depo_threads` and `dbo.dts_depo_attachments`.
+
+
+## Menu Item Daily & Hourly Aggregates
+
+5. `007_menu_item_aggregates.sql` — Creates (or upgrades in-place) `dbo.agg_daily_menuitem` (daily store/item/`sales_type` [RevenueCenter]/`ordertypename` grain, including filtered index for `FOC WASTE` Marketing FOC queries) and `dbo.agg_hourly_menuitem` (hourly `0..23` grain derived from `TRANSDATETIME`), plus single-pass loader `dbo.usp_Load_agg_daily_menuitem` and chunked backfill helper `dbo.usp_Backfill_agg_daily_menuitem`.
+   - One-time backfill example: `EXEC dbo.usp_Backfill_agg_daily_menuitem '2025-01-01', '2026-12-03', 7;`
+   - Nightly job: `EXEC dbo.usp_Load_agg_daily_menuitem @ThreeDaysAgo, @Yesterday;`
+
+## Store Announcements
+
+6. `008_create_dts_announcements.sql` — Idempotent creation script for `dbo.dts_announcements` and lookup index `IX_dts_announcements_active_location_created` supporting global (`location_name IS NULL`) and store-targeted announcements.

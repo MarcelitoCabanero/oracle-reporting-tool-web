@@ -11,6 +11,7 @@ import { SystemSalesSummary } from '../features/systemsales/SystemSalesSummary';
 import { FinanceInsightDashboard } from '../features/financeinsight/FinanceInsightDashboard';
 import { PromotionsReport } from '../features/promotions/PromotionsReport';
 import { SalesTargetReport } from '../features/salestarget/SalesTargetReport';
+import { AnnouncementsPage } from '../features/announcements/AnnouncementsPage';
 import { UserManagementPage } from '../features/admin/UserManagementPage';
 import { SessionTimeoutModal } from '../components/common/SessionTimeoutModal';
 import { ALL_MODULE_KEYS, hasModuleAccess, useAuth } from '../features/auth/AuthContext';
@@ -32,6 +33,7 @@ const validPages: Page[] = [
   'tender-listing',
   'rof',
   'deposit',
+  'announcements',
   'user-management',
 ];
 
@@ -220,6 +222,12 @@ export function App() {
             {canAccess('finance-insight') && (visitedPages['finance-insight'] || activePage === 'finance-insight') && (
               <div style={{ display: activePage === 'finance-insight' ? 'block' : 'none' }}>
                 <FinanceInsightDashboard />
+              </div>
+            )}
+
+            {canAccess('announcements') && (visitedPages.announcements || activePage === 'announcements') && (
+              <div style={{ display: activePage === 'announcements' ? 'block' : 'none' }}>
+                <AnnouncementsPage />
               </div>
             )}
 

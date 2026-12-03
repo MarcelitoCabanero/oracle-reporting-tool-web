@@ -37,6 +37,8 @@ function getPageTitle(page: Page): string {
       return 'Remittance of Funds';
     case 'deposit':
       return 'Deposit Monitoring';
+    case 'announcements':
+      return 'Store Announcements';
     case 'user-management':
       return 'User Maintenance & Access Control';
     default:

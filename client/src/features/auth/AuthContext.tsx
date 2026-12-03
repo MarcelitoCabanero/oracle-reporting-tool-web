@@ -17,7 +17,8 @@ export type ModuleKey =
   | 'promotions'
   | 'menu-item'
   | 'rof'
-  | 'deposit';
+  | 'deposit'
+  | 'announcements';
 
 export const ALL_MODULE_KEYS: readonly ModuleKey[] = [
   'dashboard',
@@ -29,6 +30,7 @@ export const ALL_MODULE_KEYS: readonly ModuleKey[] = [
   'menu-item',
   'rof',
   'deposit',
+  'announcements',
 ] as const;
 
 export interface User {

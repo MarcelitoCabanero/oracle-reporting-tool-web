@@ -1,11 +1,15 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import {
   Award,
   BarChart3,
   CalendarDays,
+  Check,
+  ChevronDown,
+  Clock,
   EyeOff,
   FileSpreadsheet,
   FileText,
+  Gift,
   Info,
   Layers3,
   PieChart,
@@ -20,12 +24,18 @@ import {
 import { useAuth } from '../auth/AuthContext';
 import { StoreSearchSelect } from '../../components/common/StoreSearchSelect';
 import {
+  exportMenuItemFocToExcel,
+  exportMenuItemFocToPdf,
   exportMenuItemPivotToExcel,
   exportMenuItemPivotToPdf,
   exportMenuItemSummaryToExcel,
   exportMenuItemSummaryToPdf,
   type MenuItemDailyTrendRow,
+  type MenuItemDataSource,
   type MenuItemFilterMeta,
+  type MenuItemFocRow,
+  type MenuItemHourlyBucket,
+  type MenuItemHourlyResponse,
   type MenuItemMetrics,
   type MenuItemSalesTypeRow,
   type MenuItemStoreTrendRow,
@@ -33,13 +43,22 @@ import {
   type PivotedMenuItemRow,
 } from './menuItemExportUtils';
 
+const FOC_MARKETING_ORDER_TYPES = [
+  'FOC Mktg Photoshoot',
+  'FOC Mktg Sampling',
+  'FOC Mktg Package',
+  'FOC Mktg Promotion',
+];
+
+type HourlyRangeMode = 'active' | 'full24';
+
 interface StoreOption {
   LOCATIONID: number;
   LOCATIONNAME: string;
   ORGLOCATIONREF: string;
 }
 
-type MenuItemTab = 'sales-type' | 'summary';
+type MenuItemTab = 'sales-type' | 'summary' | 'foc';
 type TrendGranularity = 'store' | 'daily' | 'monthly';
 type ChartMetricMode = 'netSales' | 'qty';
 type TrendSortOrder = 'chronological' | 'desc' | 'asc';
@@ -55,7 +74,8 @@ interface MenuItemSavedSession {
   salesTypeRows: MenuItemSalesTypeRow[];
   salesTypes: string[];
   salesTypeLoadedFilters: MenuItemFilterMeta | null;
-  selectedSalesType: string;
+  selectedSalesType?: string; // Legacy single-select (migrated on load)
+  selectedSalesTypes?: string[]; // [] = All Sales Types
   salesTypeSearch: string;
   hideZeroItems: boolean;
   // Tab 2: Summary + Graphical Report
@@ -72,6 +92,12 @@ interface MenuItemSavedSession {
   trendMetric: ChartMetricMode;
   trendSortOrder?: TrendSortOrder;
   topItemsMetric: ChartMetricMode;
+  // Tab 3: Menu Item by FOC
+  focRows?: MenuItemFocRow[];
+  focLoadedFilters?: MenuItemFilterMeta | null;
+  selectedFocOrderTypes?: string[];
+  selectedFocStoreFilter?: string;
+  focSearch?: string;
 }
 
 function loadMenuItemSession(): Partial<MenuItemSavedSession> {
@@ -143,6 +169,27 @@ function formatFullDate(dateStr: string): string {
     month: 'short',
     day: 'numeric',
   });
+}
+
+function formatHourShort(hour: number): string {
+  const h12 = hour % 12 === 0 ? 12 : hour % 12;
+  return `${h12}${hour < 12 ? 'a' : 'p'}`;
+}
+
+function formatHourRange(hour: number): string {
+  const fmt = (h: number) => {
+    const norm = ((h % 24) + 24) % 24;
+    const h12 = norm % 12 === 0 ? 12 : norm % 12;
+    return `${h12}:00 ${norm < 12 ? 'AM' : 'PM'}`;
+  };
+  return `${fmt(hour)} – ${fmt(hour + 1)}`;
+}
+
+function formatDataSourceLabel(source?: MenuItemDataSource): string | null {
+  if (source === 'aggregate') return 'Pre-Aggregated';
+  if (source === 'hybrid') return 'Hybrid (Agg + Live)';
+  if (source === 'raw') return 'Live Raw';
+  return null;
 }
 
 /** "PH002-MOA" -> "MOA" */
@@ -223,9 +270,15 @@ export function MenuItemReport() {
   );
   const [salesTypeLoading, setSalesTypeLoading] = useState<boolean>(false);
   const [salesTypeError, setSalesTypeError] = useState<string | null>(null);
-  const [selectedSalesType, setSelectedSalesType] = useState<string>(
-    () => savedSession.selectedSalesType ?? ''
-  );
+  const [selectedSalesTypes, setSelectedSalesTypes] = useState<string[]>(() => {
+    if (Array.isArray(savedSession.selectedSalesTypes)) {
+      return savedSession.selectedSalesTypes.filter(Boolean);
+    }
+    if (savedSession.selectedSalesType) {
+      return [savedSession.selectedSalesType];
+    }
+    return [];
+  });
   const [salesTypeSearch, setSalesTypeSearch] = useState<string>(
     () => savedSession.salesTypeSearch ?? ''
   );
@@ -276,6 +329,43 @@ export function MenuItemReport() {
   const [hoveredTrendIndex, setHoveredTrendIndex] = useState<number | null>(null);
   const [showChartInfo, setShowChartInfo] = useState<boolean>(false);
 
+  // Hourly Sold Trend & Performance state (non-blocking parallel loader)
+  const [hourlyData, setHourlyData] = useState<MenuItemHourlyResponse | null>(null);
+  const [hourlyLoading, setHourlyLoading] = useState<boolean>(false);
+  const [hourlyError, setHourlyError] = useState<string | null>(null);
+  const [hourlyMetric, setHourlyMetric] = useState<ChartMetricMode>('netSales');
+  const [hourlyRangeMode, setHourlyRangeMode] = useState<HourlyRangeMode>('active');
+
+  // Tab 3: Menu Item by FOC state
+  const [focRows, setFocRows] = useState<MenuItemFocRow[]>(() => savedSession.focRows ?? []);
+  const [focLoadedFilters, setFocLoadedFilters] = useState<MenuItemFilterMeta | null>(
+    () => savedSession.focLoadedFilters ?? null
+  );
+  const [focLoading, setFocLoading] = useState<boolean>(false);
+  const [focError, setFocError] = useState<string | null>(null);
+  const [selectedFocOrderTypes, setSelectedFocOrderTypes] = useState<string[]>(
+    () => savedSession.selectedFocOrderTypes ?? []
+  );
+  const [selectedFocStoreFilter, setSelectedFocStoreFilter] = useState<string>(
+    () => savedSession.selectedFocStoreFilter ?? ''
+  );
+  const [focSearch, setFocSearch] = useState<string>(() => savedSession.focSearch ?? '');
+
+  const salesTypeAbortRef = useRef<AbortController | null>(null);
+  const summaryAbortRef = useRef<AbortController | null>(null);
+  const hourlyAbortRef = useRef<AbortController | null>(null);
+  const focAbortRef = useRef<AbortController | null>(null);
+  const hydratedHourlyRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    return () => {
+      salesTypeAbortRef.current?.abort();
+      summaryAbortRef.current?.abort();
+      hourlyAbortRef.current?.abort();
+      focAbortRef.current?.abort();
+    };
+  }, []);
+
   // Persist session state to sessionStorage
   useEffect(() => {
     try {
@@ -287,7 +377,7 @@ export function MenuItemReport() {
         salesTypeRows,
         salesTypes,
         salesTypeLoadedFilters,
-        selectedSalesType,
+        selectedSalesTypes,
         salesTypeSearch,
         hideZeroItems,
         summaryRows,
@@ -303,6 +393,11 @@ export function MenuItemReport() {
         trendMetric,
         trendSortOrder,
         topItemsMetric,
+        focRows,
+        focLoadedFilters,
+        selectedFocOrderTypes,
+        selectedFocStoreFilter,
+        focSearch,
       };
       window.sessionStorage.setItem(MENU_ITEM_SESSION_KEY, JSON.stringify(payload));
     } catch {
@@ -316,7 +411,7 @@ export function MenuItemReport() {
     salesTypeRows,
     salesTypes,
     salesTypeLoadedFilters,
-    selectedSalesType,
+    selectedSalesTypes,
     salesTypeSearch,
     hideZeroItems,
     summaryRows,
@@ -332,6 +427,11 @@ export function MenuItemReport() {
     trendMetric,
     trendSortOrder,
     topItemsMetric,
+    focRows,
+    focLoadedFilters,
+    selectedFocOrderTypes,
+    selectedFocStoreFilter,
+    focSearch,
   ]);
 
   // Fetch active physical stores on mount
@@ -374,6 +474,63 @@ export function MenuItemReport() {
     };
   }, [token, user?.locationName]);
 
+  // Non-blocking fetcher for Hourly Sold Trend & Performance
+  async function fetchMenuItemHourly(params: {
+    locationName: string;
+    dateFrom: string;
+    dateTo: string;
+  }) {
+    if (!token) return;
+    hourlyAbortRef.current?.abort();
+    const controller = new AbortController();
+    hourlyAbortRef.current = controller;
+
+    setHourlyLoading(true);
+    setHourlyError(null);
+
+    try {
+      const res = await fetch('/api/reports/menu-item/hourly', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        signal: controller.signal,
+        body: JSON.stringify(params),
+      });
+
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Failed to load Hourly Sold Trend.');
+      }
+
+      if (!controller.signal.aborted) {
+        setHourlyData(data as MenuItemHourlyResponse);
+      }
+    } catch (err) {
+      if ((err as Error).name === 'AbortError') return;
+      if (!controller.signal.aborted) {
+        setHourlyError((err as Error).message);
+      }
+    } finally {
+      if (!controller.signal.aborted) {
+        setHourlyLoading(false);
+      }
+    }
+  }
+
+  // Hydrate Hourly card once if summaryLoadedFilters was restored from sessionStorage
+  useEffect(() => {
+    if (!token || !summaryLoadedFilters || hydratedHourlyRef.current) return;
+    hydratedHourlyRef.current = true;
+    void fetchMenuItemHourly({
+      locationName: summaryLoadedFilters.locationName,
+      dateFrom: summaryLoadedFilters.dateFrom,
+      dateTo: summaryLoadedFilters.dateTo,
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [token, summaryLoadedFilters]);
+
   // Generate Tab 1: Menu Item by Sales Type
   async function handleGenerateSalesType() {
     if (!selectedLocation) {
@@ -389,6 +546,10 @@ export function MenuItemReport() {
       return;
     }
 
+    salesTypeAbortRef.current?.abort();
+    const controller = new AbortController();
+    salesTypeAbortRef.current = controller;
+
     setSalesTypeError(null);
     setSalesTypeLoading(true);
 
@@ -399,6 +560,7 @@ export function MenuItemReport() {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`,
         },
+        signal: controller.signal,
         body: JSON.stringify({
           locationName: selectedLocation,
           dateFrom,
@@ -411,23 +573,31 @@ export function MenuItemReport() {
         throw new Error(data.error || 'Failed to generate Menu Item by Sales Type report.');
       }
 
+      if (controller.signal.aborted) return;
+
       setSalesTypeRows(data.rows ?? []);
       setSalesTypes(data.salesTypes ?? []);
-      setSelectedSalesType('');
+      setSelectedSalesTypes([]);
       setSalesTypeSearch('');
       setSalesTypeLoadedFilters({
         locationName: selectedLocation,
         dateFrom,
         dateTo,
+        dataSource: data.dataSource as MenuItemDataSource | undefined,
       });
     } catch (err) {
-      setSalesTypeError((err as Error).message);
+      if ((err as Error).name === 'AbortError') return;
+      if (!controller.signal.aborted) {
+        setSalesTypeError((err as Error).message);
+      }
     } finally {
-      setSalesTypeLoading(false);
+      if (!controller.signal.aborted) {
+        setSalesTypeLoading(false);
+      }
     }
   }
 
-  // Generate Tab 2: Menu Item Summary + Graphical Report
+  // Generate Tab 2: Menu Item Summary + Graphical Report + Hourly Sold Trend
   async function handleGenerateSummary() {
     if (!selectedLocation) {
       setSummaryError('Please select a Store / Location.');
@@ -442,8 +612,20 @@ export function MenuItemReport() {
       return;
     }
 
+    summaryAbortRef.current?.abort();
+    const controller = new AbortController();
+    summaryAbortRef.current = controller;
+
     setSummaryError(null);
     setSummaryLoading(true);
+    hydratedHourlyRef.current = true;
+
+    // Kick off non-blocking Hourly Sold Trend fetch in parallel
+    void fetchMenuItemHourly({
+      locationName: selectedLocation,
+      dateFrom,
+      dateTo,
+    });
 
     try {
       const res = await fetch('/api/reports/menu-item/summary', {
@@ -452,6 +634,7 @@ export function MenuItemReport() {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`,
         },
+        signal: controller.signal,
         body: JSON.stringify({
           locationName: selectedLocation,
           dateFrom,
@@ -463,6 +646,8 @@ export function MenuItemReport() {
       if (!res.ok) {
         throw new Error(data.error || 'Failed to generate Menu Item Summary report.');
       }
+
+      if (controller.signal.aborted) return;
 
       const loadedTrend: MenuItemDailyTrendRow[] = data.dailyTrend ?? [];
       const loadedStoreTrend: MenuItemStoreTrendRow[] = data.storeTrend ?? [];
@@ -485,11 +670,82 @@ export function MenuItemReport() {
         locationName: selectedLocation,
         dateFrom,
         dateTo,
+        dataSource: data.dataSource as MenuItemDataSource | undefined,
       });
     } catch (err) {
-      setSummaryError((err as Error).message);
+      if ((err as Error).name === 'AbortError') return;
+      if (!controller.signal.aborted) {
+        setSummaryError((err as Error).message);
+      }
     } finally {
-      setSummaryLoading(false);
+      if (!controller.signal.aborted) {
+        setSummaryLoading(false);
+      }
+    }
+  }
+
+  // Generate Tab 3: Menu Item by FOC (REVENUECENTERNAME = 'FOC' + Marketing FOC OrderTypes)
+  async function handleGenerateFoc() {
+    if (!selectedLocation) {
+      setFocError('Please select a Store / Location.');
+      return;
+    }
+    if (!dateFrom || !dateTo) {
+      setFocError('Please select both Date From and Date To.');
+      return;
+    }
+    if (dateTo < dateFrom) {
+      setFocError('Date To cannot be earlier than Date From.');
+      return;
+    }
+
+    focAbortRef.current?.abort();
+    const controller = new AbortController();
+    focAbortRef.current = controller;
+
+    setFocError(null);
+    setFocLoading(true);
+
+    try {
+      const res = await fetch('/api/reports/menu-item/by-foc', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        signal: controller.signal,
+        body: JSON.stringify({
+          locationName: selectedLocation,
+          dateFrom,
+          dateTo,
+        }),
+      });
+
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Failed to generate Menu Item by FOC report.');
+      }
+
+      if (controller.signal.aborted) return;
+
+      setFocRows(data.rows ?? []);
+      setSelectedFocStoreFilter('');
+      setFocSearch('');
+      setFocLoadedFilters({
+        locationName: selectedLocation,
+        dateFrom,
+        dateTo,
+        dataSource: data.dataSource as MenuItemDataSource | undefined,
+      });
+    } catch (err) {
+      if ((err as Error).name === 'AbortError') return;
+      if (!controller.signal.aborted) {
+        setFocError((err as Error).message);
+      }
+    } finally {
+      if (!controller.signal.aborted) {
+        setFocLoading(false);
+      }
     }
   }
 
@@ -497,19 +753,29 @@ export function MenuItemReport() {
   // TAB 1 COMPUTATIONS: PIVOT MATRIX BY SALES TYPE
   // ============================================================================
 
+  const selectedSalesTypeSet = useMemo(
+    () => new Set(selectedSalesTypes),
+    [selectedSalesTypes]
+  );
+
   const visibleSalesTypes = useMemo(() => {
-    if (selectedSalesType && salesTypes.includes(selectedSalesType)) {
-      return [selectedSalesType];
+    if (selectedSalesTypes.length > 0) {
+      const matched = salesTypes.filter((st) => selectedSalesTypeSet.has(st));
+      if (matched.length > 0) return matched;
     }
     return salesTypes;
-  }, [salesTypes, selectedSalesType]);
+  }, [salesTypes, selectedSalesTypes, selectedSalesTypeSet]);
+
+  const selectedSalesTypesExportLabel =
+    selectedSalesTypes.length > 0 ? visibleSalesTypes.join(', ') : '';
 
   const { pivotedRows, pivotColumnTotals, pivotGrandTotal } = useMemo(() => {
     const query = salesTypeSearch.trim().toLowerCase();
     const itemMap = new Map<string, PivotedMenuItemRow>();
+    const hasSalesTypeFilter = selectedSalesTypes.length > 0;
 
     for (const r of salesTypeRows) {
-      if (selectedSalesType && r.salesType !== selectedSalesType) {
+      if (hasSalesTypeFilter && !selectedSalesTypeSet.has(r.salesType)) {
         continue;
       }
 
@@ -595,7 +861,14 @@ export function MenuItemReport() {
       pivotColumnTotals: colTotals,
       pivotGrandTotal: grand,
     };
-  }, [salesTypeRows, visibleSalesTypes, selectedSalesType, salesTypeSearch, hideZeroItems]);
+  }, [
+    salesTypeRows,
+    visibleSalesTypes,
+    selectedSalesTypes,
+    selectedSalesTypeSet,
+    salesTypeSearch,
+    hideZeroItems,
+  ]);
 
   // ============================================================================
   // TAB 2 COMPUTATIONS: SUMMARY, CHARTS & ANALYTICS
@@ -805,7 +1078,130 @@ export function MenuItemReport() {
     return [...filteredSummaryRows].sort((a, b) => b.netSales - a.netSales)[0] ?? null;
   }, [filteredSummaryRows]);
 
-  const isLoadingCurrentTab = activeTab === 'sales-type' ? salesTypeLoading : summaryLoading;
+  // ============================================================================
+  // TAB 3 COMPUTATIONS: MENU ITEM BY FOC (GROUPED BY LOCATIONNAME)
+  // ============================================================================
+
+  const selectedFocOrderTypeSet = useMemo(
+    () => new Set(selectedFocOrderTypes),
+    [selectedFocOrderTypes]
+  );
+
+  const availableFocLocations = useMemo(() => {
+    const set = new Set<string>();
+    for (const r of focRows) {
+      if (r.locationName) set.add(r.locationName);
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [focRows]);
+
+  const filteredFocRows = useMemo(() => {
+    const q = focSearch.trim().toLowerCase();
+    const hasOtFilter = selectedFocOrderTypes.length > 0;
+    return focRows.filter((r) => {
+      if (hasOtFilter && !selectedFocOrderTypeSet.has(r.orderTypeName)) return false;
+      if (selectedFocStoreFilter && r.locationName !== selectedFocStoreFilter) return false;
+      if (
+        q &&
+        !r.locationName.toLowerCase().includes(q) &&
+        !r.orderTypeName.toLowerCase().includes(q) &&
+        !r.itemNumber.toLowerCase().includes(q) &&
+        !r.itemName.toLowerCase().includes(q)
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }, [
+    focRows,
+    selectedFocOrderTypes,
+    selectedFocOrderTypeSet,
+    selectedFocStoreFilter,
+    focSearch,
+  ]);
+
+  const focGroupedByStore = useMemo(() => {
+    const map = new Map<
+      string,
+      { locationName: string; rows: MenuItemFocRow[]; subtotal: MenuItemMetrics }
+    >();
+
+    for (const r of filteredFocRows) {
+      const loc = r.locationName || 'Unspecified Store';
+      let group = map.get(loc);
+      if (!group) {
+        group = {
+          locationName: loc,
+          rows: [],
+          subtotal: { qty: 0, grossAmount: 0, itemDiscount: 0, netSales: 0 },
+        };
+        map.set(loc, group);
+      }
+      group.rows.push(r);
+      group.subtotal.qty += r.qty;
+      group.subtotal.grossAmount += r.grossAmount;
+      group.subtotal.itemDiscount += r.itemDiscount;
+      group.subtotal.netSales += r.netSales;
+    }
+
+    return Array.from(map.values())
+      .sort((a, b) => a.locationName.localeCompare(b.locationName))
+      .map((g) => ({
+        ...g,
+        rows: [...g.rows].sort(
+          (a, b) =>
+            a.orderTypeName.localeCompare(b.orderTypeName) ||
+            a.itemNumber.localeCompare(b.itemNumber, undefined, { numeric: true })
+        ),
+      }));
+  }, [filteredFocRows]);
+
+  const focVisibleTotals = useMemo(() => {
+    const orderTypeQtyMap = new Map<string, number>();
+    const uniqueItems = new Set<string>();
+    const totals: MenuItemMetrics = { qty: 0, grossAmount: 0, itemDiscount: 0, netSales: 0 };
+
+    for (const r of filteredFocRows) {
+      totals.qty += r.qty;
+      totals.grossAmount += r.grossAmount;
+      totals.itemDiscount += r.itemDiscount;
+      totals.netSales += r.netSales;
+      if (r.itemNumber) uniqueItems.add(r.itemNumber);
+      if (r.orderTypeName) {
+        orderTypeQtyMap.set(
+          r.orderTypeName,
+          (orderTypeQtyMap.get(r.orderTypeName) ?? 0) + r.qty
+        );
+      }
+    }
+
+    let topOrderType = '';
+    let topOrderTypeQty = 0;
+    for (const [ot, qty] of orderTypeQtyMap.entries()) {
+      if (qty > topOrderTypeQty) {
+        topOrderTypeQty = qty;
+        topOrderType = ot;
+      }
+    }
+
+    return {
+      ...totals,
+      uniqueItemCount: uniqueItems.size,
+      activeOrderTypeCount: orderTypeQtyMap.size,
+      topOrderType,
+      topOrderTypeQty,
+    };
+  }, [filteredFocRows]);
+
+  const focOrderTypeExportLabel =
+    selectedFocOrderTypes.length > 0 ? selectedFocOrderTypes.join(', ') : '';
+
+  const isLoadingCurrentTab =
+    activeTab === 'sales-type'
+      ? salesTypeLoading
+      : activeTab === 'summary'
+      ? summaryLoading
+      : focLoading;
 
   return (
     <div className="system-sales-workspace menuitem-workspace">
@@ -818,7 +1214,7 @@ export function MenuItemReport() {
           <div className="min-w-0">
             <h2 className="h5 fw-bold mb-0 bom-main-heading">Menu Item Sales &amp; Analytics</h2>
             <p className="menuitem-subtitle mb-0">
-              Analyze store product performance across sales channels (Pivot Matrix) and visual category/monthly summaries.
+              Analyze store product performance across sales channels, visual summaries, and Marketing FOC redemptions.
             </p>
           </div>
         </div>
@@ -834,6 +1230,17 @@ export function MenuItemReport() {
           >
             <ShoppingBag size={15} />
             <span>Menu Item by Sales Type</span>
+          </button>
+
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'foc'}
+            className={`menuitem-tab-btn ${activeTab === 'foc' ? 'active' : ''}`}
+            onClick={() => setActiveTab('foc')}
+          >
+            <Gift size={15} />
+            <span>Menu Item by FOC</span>
           </button>
 
           <button
@@ -915,7 +1322,11 @@ export function MenuItemReport() {
               type="button"
               className="btn menuitem-generate-btn d-inline-flex align-items-center justify-content-center gap-2"
               onClick={
-                activeTab === 'sales-type' ? handleGenerateSalesType : handleGenerateSummary
+                activeTab === 'sales-type'
+                  ? handleGenerateSalesType
+                  : activeTab === 'summary'
+                  ? handleGenerateSummary
+                  : handleGenerateFoc
               }
               disabled={isLoadingCurrentTab || !selectedLocation || !dateFrom || !dateTo}
             >
@@ -925,7 +1336,9 @@ export function MenuItemReport() {
                   ? 'Generating...'
                   : activeTab === 'sales-type'
                   ? 'Generate Matrix'
-                  : 'Generate Summary'}
+                  : activeTab === 'summary'
+                  ? 'Generate Summary'
+                  : 'Generate FOC'}
               </span>
             </button>
           </div>
@@ -940,6 +1353,12 @@ export function MenuItemReport() {
         {activeTab === 'summary' && summaryError && (
           <div className="alert alert-danger py-2 small mt-3 mb-0 rounded-3" role="alert">
             {summaryError}
+          </div>
+        )}
+
+        {activeTab === 'foc' && focError && (
+          <div className="alert alert-danger py-2 small mt-3 mb-0 rounded-3" role="alert">
+            {focError}
           </div>
         )}
       </div>
@@ -1026,6 +1445,11 @@ export function MenuItemReport() {
                   >
                     Channels: <strong>{visibleSalesTypes.join(', ') || 'None'}</strong>
                   </span>
+                  {formatDataSourceLabel(salesTypeLoadedFilters.dataSource) && (
+                    <span className="menuitem-meta-pill">
+                      Source: <strong>{formatDataSourceLabel(salesTypeLoadedFilters.dataSource)}</strong>
+                    </span>
+                  )}
                 </div>
 
                 <div className="menuitem-toolbar-actions">
@@ -1042,21 +1466,13 @@ export function MenuItemReport() {
                     <span>{hideZeroItems ? 'Zero Items Hidden' : 'Hide Zero Items'}</span>
                   </button>
 
-                  {/* Sales Type Channel Filter */}
-                  <select
-                    className="form-select form-select-sm menuitem-toolbar-select"
-                    value={selectedSalesType}
-                    onChange={(e) => setSelectedSalesType(e.target.value)}
+                  {/* Multi-Select Sales Type Channel Filter */}
+                  <SalesTypeMultiSelect
+                    salesTypes={salesTypes}
+                    value={selectedSalesTypes}
+                    onChange={setSelectedSalesTypes}
                     disabled={salesTypes.length === 0}
-                    aria-label="Filter by Sales Type"
-                  >
-                    <option value="">All Sales Types ({salesTypes.length})</option>
-                    {salesTypes.map((st) => (
-                      <option key={st} value={st}>
-                        {st}
-                      </option>
-                    ))}
-                  </select>
+                  />
 
                   {/* Instant Keyword Search */}
                   <div className="menuitem-search-box">
@@ -1092,7 +1508,7 @@ export function MenuItemReport() {
                           pivotColumnTotals,
                           pivotGrandTotal,
                           salesTypeLoadedFilters,
-                          selectedSalesType
+                          selectedSalesTypesExportLabel
                         )
                       }
                       disabled={pivotedRows.length === 0}
@@ -1112,7 +1528,7 @@ export function MenuItemReport() {
                           pivotColumnTotals,
                           pivotGrandTotal,
                           salesTypeLoadedFilters,
-                          selectedSalesType
+                          selectedSalesTypesExportLabel
                         )
                       }
                       disabled={pivotedRows.length === 0}
@@ -1673,6 +2089,26 @@ export function MenuItemReport() {
                 )}
               </div>
 
+              {/* Hourly Sold Trend & Performance (Sold / Net Sales ₱ & Qty) */}
+              <MenuItemHourlyTrendCard
+                data={hourlyData}
+                loading={hourlyLoading}
+                error={hourlyError}
+                loadedFilters={summaryLoadedFilters}
+                selectedMajorGroup={selectedMajorGroup}
+                metric={hourlyMetric}
+                onChangeMetric={setHourlyMetric}
+                rangeMode={hourlyRangeMode}
+                onChangeRangeMode={setHourlyRangeMode}
+                onRetry={() =>
+                  void fetchMenuItemHourly({
+                    locationName: summaryLoadedFilters.locationName,
+                    dateFrom: summaryLoadedFilters.dateFrom,
+                    dateTo: summaryLoadedFilters.dateTo,
+                  })
+                }
+              />
+
               {/* Secondary Graphical Cards: Top 10 Menu Items + Major Group Category Share */}
               <div className="row g-3">
                 {/* Top 10 Best-Selling Menu Items */}
@@ -1884,6 +2320,11 @@ export function MenuItemReport() {
                     Showing <strong>{filteredSummaryRows.length}</strong> of{' '}
                     <strong>{summaryRows.length}</strong> Item(s)
                   </span>
+                  {formatDataSourceLabel(summaryLoadedFilters.dataSource) && (
+                    <span className="menuitem-meta-pill">
+                      Source: <strong>{formatDataSourceLabel(summaryLoadedFilters.dataSource)}</strong>
+                    </span>
+                  )}
                 </div>
 
                 <div className="menuitem-toolbar-actions">
@@ -1966,7 +2407,8 @@ export function MenuItemReport() {
                           summaryVisibleTotals,
                           summaryLoadedFilters,
                           selectedMajorGroup,
-                          storeTrend
+                          storeTrend,
+                          hourlyData
                         )
                       }
                       disabled={filteredSummaryRows.length === 0}
@@ -2140,6 +2582,270 @@ export function MenuItemReport() {
           )}
         </>
       )}
+
+      {/* ===================================================================
+          TAB 3: MENU ITEM BY FOC (REVENUE CENTER = FOC, GROUPED BY LOCATION)
+          =================================================================== */}
+      {activeTab === 'foc' && (
+        <>
+          {focLoadedFilters ? (
+            <div className="d-flex flex-column gap-3">
+              {/* 4 Focused FOC Qty KPI Cards */}
+              <div className="row g-3">
+                <div className="col-6 col-xl-3">
+                  <div className="menuitem-kpi-card h-100">
+                    <div className="d-flex align-items-center justify-content-between">
+                      <span className="menuitem-kpi-label">Total FOC Qty</span>
+                      <Gift size={16} className="menuitem-kpi-icon" />
+                    </div>
+                    <div className="menuitem-kpi-value">{formatQty(focVisibleTotals.qty)}</div>
+                    <div className="menuitem-kpi-subtext">
+                      Across {focVisibleTotals.uniqueItemCount} unique menu item(s)
+                    </div>
+                  </div>
+                </div>
+
+                <div className="col-6 col-xl-3">
+                  <div className="menuitem-kpi-card h-100">
+                    <div className="d-flex align-items-center justify-content-between">
+                      <span className="menuitem-kpi-label">Avg FOC Qty / Store</span>
+                      <BarChart3 size={16} className="menuitem-kpi-icon" />
+                    </div>
+                    <div className="menuitem-kpi-value">
+                      {formatQty(
+                        focGroupedByStore.length > 0
+                          ? focVisibleTotals.qty / focGroupedByStore.length
+                          : 0
+                      )}
+                    </div>
+                    <div className="menuitem-kpi-subtext">
+                      {filteredFocRows.length} FOC item line(s) recorded
+                    </div>
+                  </div>
+                </div>
+
+                <div className="col-6 col-xl-3">
+                  <div className="menuitem-kpi-card h-100">
+                    <div className="d-flex align-items-center justify-content-between">
+                      <span className="menuitem-kpi-label">Active FOC Order Types</span>
+                      <ShoppingBag size={16} className="menuitem-kpi-icon" />
+                    </div>
+                    <div className="menuitem-kpi-value">
+                      {focVisibleTotals.activeOrderTypeCount} / {FOC_MARKETING_ORDER_TYPES.length}
+                    </div>
+                    <div
+                      className="menuitem-kpi-subtext text-truncate"
+                      title={focVisibleTotals.topOrderType || 'None'}
+                    >
+                      {focVisibleTotals.topOrderType
+                        ? `Top: ${focVisibleTotals.topOrderType} (${formatQty(
+                            focVisibleTotals.topOrderTypeQty
+                          )} qty)`
+                        : 'No FOC orders recorded'}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="col-6 col-xl-3">
+                  <div className="menuitem-kpi-card h-100">
+                    <div className="d-flex align-items-center justify-content-between">
+                      <span className="menuitem-kpi-label">Participating Stores</span>
+                      <StoreIcon size={16} className="menuitem-kpi-icon" />
+                    </div>
+                    <div className="menuitem-kpi-value">{focGroupedByStore.length}</div>
+                    <div className="menuitem-kpi-subtext">Revenue Center: FOC WASTE</div>
+                  </div>
+                </div>
+              </div>
+
+              {/* FOC Filter & Export Toolbar */}
+              <div className="menuitem-toolbar-bar">
+                <div className="menuitem-toolbar-meta">
+                  <span className="menuitem-meta-pill">
+                    Store:{' '}
+                    <strong>
+                      {focLoadedFilters.locationName === 'ALL'
+                        ? `ALL STORES (${focGroupedByStore.length})`
+                        : focLoadedFilters.locationName}
+                    </strong>
+                  </span>
+                  <span className="menuitem-meta-pill">
+                    Period: <strong>{focLoadedFilters.dateFrom}</strong> to{' '}
+                    <strong>{focLoadedFilters.dateTo}</strong>
+                  </span>
+                  <span className="menuitem-meta-pill">
+                    Revenue Center: <strong>FOC WASTE</strong>
+                  </span>
+                  {formatDataSourceLabel(focLoadedFilters.dataSource) && (
+                    <span className="menuitem-meta-pill">
+                      Source: <strong>{formatDataSourceLabel(focLoadedFilters.dataSource)}</strong>
+                    </span>
+                  )}
+                </div>
+
+                <div className="menuitem-toolbar-actions">
+                  {/* Multi-Select Order Type Filter */}
+                  <SalesTypeMultiSelect
+                    salesTypes={FOC_MARKETING_ORDER_TYPES}
+                    value={selectedFocOrderTypes}
+                    onChange={setSelectedFocOrderTypes}
+                    allLabel="All FOC Order Types"
+                    pluralLabel="Order Types"
+                    ariaLabel="Filter by FOC Order Type"
+                  />
+
+                  {/* Location Sub-Filter when ALL STORES has multiple locations */}
+                  {availableFocLocations.length > 1 && (
+                    <select
+                      className="form-select form-select-sm menuitem-toolbar-select"
+                      value={selectedFocStoreFilter}
+                      onChange={(e) => setSelectedFocStoreFilter(e.target.value)}
+                      aria-label="Filter FOC results by Location"
+                    >
+                      <option value="">
+                        All Locations ({availableFocLocations.length})
+                      </option>
+                      {availableFocLocations.map((loc) => (
+                        <option key={loc} value={loc}>
+                          {loc}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+
+                  {/* Instant Keyword Search */}
+                  <div className="menuitem-search-box">
+                    <Search size={14} className="menuitem-search-icon" />
+                    <input
+                      type="text"
+                      className="form-control form-control-sm menuitem-search-input"
+                      placeholder="Search store, order type, or item..."
+                      value={focSearch}
+                      onChange={(e) => setFocSearch(e.target.value)}
+                    />
+                    {focSearch && (
+                      <button
+                        type="button"
+                        className="menuitem-search-clear"
+                        onClick={() => setFocSearch('')}
+                        title="Clear search"
+                      >
+                        <X size={13} />
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Export Buttons */}
+                  <div className="d-inline-flex align-items-center gap-2 flex-shrink-0">
+                    <button
+                      type="button"
+                      className="btn rof-export-btn rof-export-btn-excel btn-sm d-inline-flex align-items-center gap-2 px-3 fw-semibold"
+                      onClick={() =>
+                        exportMenuItemFocToExcel(
+                          filteredFocRows,
+                          focVisibleTotals,
+                          focLoadedFilters,
+                          focOrderTypeExportLabel
+                        )
+                      }
+                      disabled={filteredFocRows.length === 0}
+                      title="Download FOC Report Excel Workbook (.xlsx)"
+                    >
+                      <FileSpreadsheet size={15} />
+                      <span>Excel (.xlsx)</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      className="btn rof-export-btn rof-export-btn-pdf btn-sm d-inline-flex align-items-center gap-2 px-3 fw-semibold"
+                      onClick={() =>
+                        exportMenuItemFocToPdf(
+                          focGroupedByStore,
+                          focVisibleTotals,
+                          focLoadedFilters,
+                          focOrderTypeExportLabel
+                        )
+                      }
+                      disabled={filteredFocRows.length === 0}
+                      title="Download Printable FOC Report PDF"
+                    >
+                      <FileText size={15} />
+                      <span>PDF</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              {/* Grouped-by-Location FOC Table Card */}
+              <div className="menuitem-table-card">
+                <div className="table-responsive rof-grid-scroll-container menuitem-pivot-scroll-container">
+                  <table className="table align-middle mb-0 bom-data-table menuitem-summary-table">
+                    <thead>
+                      <tr>
+                        <th style={{ width: '230px' }}>ORDER TYPE</th>
+                        <th style={{ width: '140px' }}>ITEM NUMBER</th>
+                        <th>ITEM NAME</th>
+                        <th className="text-end" style={{ width: '140px' }}>
+                          QTY
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {focGroupedByStore.length === 0 ? (
+                        <tr>
+                          <td colSpan={4} className="text-center py-5 menuitem-empty-state">
+                            No Marketing FOC items found for the selected store, date range, and order type filter.
+                          </td>
+                        </tr>
+                      ) : (
+                        <>
+                          {focGroupedByStore.map((group) => (
+                            <FocLocationGroupRows
+                              key={group.locationName}
+                              locationName={group.locationName}
+                              rows={group.rows}
+                              subtotal={group.subtotal}
+                            />
+                          ))}
+
+                          {/* Sticky GRAND TOTAL Footer Row */}
+                          <tr className="rof-total-row fw-bold">
+                            <td className="bom-charcoal-text">GRAND TOTAL</td>
+                            <td className="menuitem-footer-count">
+                              {focGroupedByStore.length} Store(s)
+                            </td>
+                            <td className="menuitem-footer-count">
+                              {filteredFocRows.length} Item Row(s)
+                            </td>
+                            <td className="num-cell bom-charcoal-text">
+                              {formatQty(focVisibleTotals.qty)}
+                            </td>
+                          </tr>
+                        </>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          ) : (
+            !focLoading && (
+              <div className="system-sales-placeholder mt-2">
+                <Gift size={36} className="mb-2 bom-charcoal-text" />
+                <h5 className="fw-bold bom-main-heading">
+                  Ready to Generate Menu Item by FOC (Marketing)
+                </h5>
+                <p className="menuitem-placeholder-copy">
+                  Select a store location (or <strong>ALL STORES</strong>) and business date range above, then click{' '}
+                  <strong>Generate FOC</strong> to view all items under Revenue Center <strong>FOC WASTE</strong> for{' '}
+                  <strong>FOC Mktg Photoshoot</strong>, <strong>FOC Mktg Sampling</strong>,{' '}
+                  <strong>FOC Mktg Package</strong>, and <strong>FOC Mktg Promotion</strong> grouped by store location.
+                </p>
+              </div>
+            )
+          )}
+        </>
+      )}
     </div>
   );
 }
@@ -2219,5 +2925,990 @@ function MetricCells({
         ₱{formatMoney(m.netSales)}
       </td>
     </>
+  );
+}
+
+
+function FocLocationGroupRows({
+  locationName,
+  rows,
+  subtotal,
+}: {
+  locationName: string;
+  rows: MenuItemFocRow[];
+  subtotal: MenuItemMetrics;
+}) {
+  return (
+    <>
+      <tr className="menuitem-foc-store-group-row">
+        <td colSpan={4}>
+          <div className="d-flex flex-wrap align-items-center justify-content-between gap-2">
+            <div className="d-flex align-items-center gap-2">
+              <StoreIcon size={14} className="bom-charcoal-text" />
+              <span className="fw-bold bom-charcoal-text">{locationName}</span>
+              <span className="menuitem-meta-pill py-0 px-2">{rows.length} item row(s)</span>
+            </div>
+            <div className="small menuitem-secondary-cell fw-semibold">
+              Subtotal Qty: <strong>{formatQty(subtotal.qty)}</strong>
+            </div>
+          </div>
+        </td>
+      </tr>
+
+      {rows.map((row, idx) => (
+        <tr key={`${locationName}-${row.orderTypeName}-${row.itemNumber}-${idx}`}>
+          <td>
+            <span className="rof-mod-badge">{row.orderTypeName}</span>
+          </td>
+          <td className="menuitem-code-cell text-nowrap">
+            <span className="menuitem-code-badge">{row.itemNumber}</span>
+          </td>
+          <td className="menuitem-name-cell fw-semibold">{row.itemName}</td>
+          <td
+            className={`num-cell ${
+              isZeroValue(row.qty) ? 'menuitem-cell-zero' : 'fw-bold bom-charcoal-text'
+            }`}
+          >
+            {formatQty(row.qty)}
+          </td>
+        </tr>
+      ))}
+
+      <tr className="menuitem-foc-subtotal-row fw-semibold">
+        <td colSpan={3} className="text-end small bom-charcoal-text">
+          {locationName} Subtotal ({rows.length} item row(s))
+        </td>
+        <td className="num-cell bom-charcoal-text">{formatQty(subtotal.qty)}</td>
+      </tr>
+    </>
+  );
+}
+
+function SalesTypeMultiSelect({
+  salesTypes,
+  value,
+  onChange,
+  disabled = false,
+  allLabel = 'All Sales Types',
+  pluralLabel = 'Sales Types',
+  ariaLabel = 'Filter by Sales Type',
+}: {
+  salesTypes: string[];
+  value: string[];
+  onChange: (next: string[]) => void;
+  disabled?: boolean;
+  allLabel?: string;
+  pluralLabel?: string;
+  ariaLabel?: string;
+}) {
+  const [isOpen, setIsOpen] = useState<boolean>(false);
+  const wrapperRef = useRef<HTMLDivElement>(null);
+
+  const selectedSet = useMemo(() => new Set(value), [value]);
+  const validSelected = useMemo(
+    () => salesTypes.filter((st) => selectedSet.has(st)),
+    [salesTypes, selectedSet]
+  );
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleMouseDown = (e: MouseEvent) => {
+      if (wrapperRef.current && !wrapperRef.current.contains(e.target as Node)) {
+        setIsOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleMouseDown);
+    return () => document.removeEventListener('mousedown', handleMouseDown);
+  }, [isOpen]);
+
+  const toggleSalesType = (st: string) => {
+    if (selectedSet.has(st)) {
+      onChange(validSelected.filter((item) => item !== st));
+    } else {
+      const nextSet = new Set([...validSelected, st]);
+      // If all items are checked, treat as All ([])
+      if (nextSet.size === salesTypes.length) {
+        onChange([]);
+      } else {
+        onChange(salesTypes.filter((item) => nextSet.has(item)));
+      }
+    }
+  };
+
+  const handleClear = () => {
+    onChange([]);
+  };
+
+  const handleKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      setIsOpen(false);
+    }
+  };
+
+  const summaryLabel =
+    validSelected.length === 0
+      ? `${allLabel} (${salesTypes.length})`
+      : validSelected.length === 1
+      ? validSelected[0]
+      : `${validSelected.length} ${pluralLabel}`;
+
+  return (
+    <div
+      className="promo-multiselect menuitem-salestype-multiselect"
+      ref={wrapperRef}
+      onKeyDown={handleKeyDown}
+    >
+      <div className="promo-multiselect-trigger-wrap">
+        <button
+          type="button"
+          role="combobox"
+          aria-expanded={isOpen}
+          aria-haspopup="listbox"
+          aria-label={ariaLabel}
+          disabled={disabled}
+          className={`form-select form-select-sm menuitem-toolbar-select promo-multiselect-trigger ${
+            validSelected.length > 0 ? 'has-selection' : ''
+          }`}
+          onClick={() => !disabled && setIsOpen((prev) => !prev)}
+          title={
+            validSelected.length > 0
+              ? `Selected: ${validSelected.join(', ')}`
+              : `${allLabel} (${salesTypes.length})`
+          }
+        >
+          <span className="promo-multiselect-summary text-truncate">{summaryLabel}</span>
+          <span className="promo-multiselect-indicators">
+            {validSelected.length > 1 && (
+              <span className="promo-multiselect-count-badge">{validSelected.length}</span>
+            )}
+            <ChevronDown
+              size={13}
+              className={`promo-multiselect-chevron ${isOpen ? 'is-open' : ''}`}
+              aria-hidden="true"
+            />
+          </span>
+        </button>
+
+        {validSelected.length > 0 && !disabled && (
+          <button
+            type="button"
+            className="promo-multiselect-inline-clear"
+            onClick={(e) => {
+              e.stopPropagation();
+              handleClear();
+            }}
+            title={`Reset to ${allLabel}`}
+            aria-label={`Clear ${pluralLabel} filter`}
+          >
+            <X size={12} />
+          </button>
+        )}
+      </div>
+
+      {isOpen && (
+        <div className="promo-multiselect-dropdown menuitem-salestype-dropdown">
+          <div className="promo-multiselect-actions">
+            <button
+              type="button"
+              className={`promo-multiselect-action-btn ${
+                validSelected.length === 0 ? 'is-active' : ''
+              }`}
+              onClick={handleClear}
+            >
+              {allLabel}
+            </button>
+            {validSelected.length > 0 && (
+              <button
+                type="button"
+                className="promo-multiselect-action-btn text-danger ms-auto"
+                onClick={handleClear}
+              >
+                Clear ({validSelected.length})
+              </button>
+            )}
+          </div>
+
+          <ul className="promo-multiselect-list" role="listbox" aria-multiselectable="true">
+            <li
+              role="option"
+              aria-selected={validSelected.length === 0}
+              className={`promo-multiselect-option promo-multiselect-all-opt ${
+                validSelected.length === 0 ? 'selected' : ''
+              }`}
+              onClick={handleClear}
+            >
+              <span
+                className={`promo-multiselect-checkbox ${
+                  validSelected.length === 0 ? 'checked' : ''
+                }`}
+              >
+                {validSelected.length === 0 && <Check size={11} strokeWidth={3} />}
+              </span>
+              <span className="store-search-option-label fw-semibold">
+                {allLabel} ({salesTypes.length})
+              </span>
+            </li>
+
+            {salesTypes.map((st) => {
+              const isSelected = selectedSet.has(st);
+              return (
+                <li
+                  key={st}
+                  role="option"
+                  aria-selected={isSelected}
+                  className={`promo-multiselect-option ${isSelected ? 'selected' : ''}`}
+                  onClick={() => toggleSalesType(st)}
+                >
+                  <span className={`promo-multiselect-checkbox ${isSelected ? 'checked' : ''}`}>
+                    {isSelected && <Check size={11} strokeWidth={3} />}
+                  </span>
+                  <span className="store-search-option-label">{st}</span>
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+      )}
+    </div>
+  );
+}
+
+
+function MenuItemHourlyTrendCard({
+  data,
+  loading,
+  error,
+  loadedFilters,
+  selectedMajorGroup,
+  metric,
+  onChangeMetric,
+  rangeMode,
+  onChangeRangeMode,
+  onRetry,
+}: {
+  data: MenuItemHourlyResponse | null;
+  loading: boolean;
+  error: string | null;
+  loadedFilters: MenuItemFilterMeta;
+  selectedMajorGroup: string;
+  metric: ChartMetricMode;
+  onChangeMetric: (metric: ChartMetricMode) => void;
+  rangeMode: HourlyRangeMode;
+  onChangeRangeMode: (mode: HourlyRangeMode) => void;
+  onRetry: () => void;
+}) {
+  const [hoveredHour, setHoveredHour] = useState<number | null>(null);
+  const [selectedCategoryCode, setSelectedCategoryCode] = useState<string>('ALL');
+  const [viewMode, setViewMode] = useState<'chart' | 'matrix'>('chart');
+
+  const categories = useMemo(() => data?.categories ?? [], [data]);
+
+  const activeCategoryObj = useMemo(
+    () =>
+      selectedCategoryCode !== 'ALL'
+        ? categories.find((c) => c.categoryCode === selectedCategoryCode) ?? null
+        : null,
+    [categories, selectedCategoryCode]
+  );
+
+  // Reset selected category if a new dataset no longer contains it
+  useEffect(() => {
+    if (
+      selectedCategoryCode !== 'ALL' &&
+      categories.length > 0 &&
+      !categories.some((c) => c.categoryCode === selectedCategoryCode)
+    ) {
+      setSelectedCategoryCode('ALL');
+    }
+  }, [categories, selectedCategoryCode]);
+
+  const activeBuckets = useMemo<MenuItemHourlyBucket[]>(() => {
+    if (!data || !data.supported) return [];
+    if (activeCategoryObj) {
+      return activeCategoryObj.hourly;
+    }
+    if (selectedMajorGroup && data.byMajorGroup?.[selectedMajorGroup]) {
+      return data.byMajorGroup[selectedMajorGroup];
+    }
+    return data.hourly;
+  }, [data, activeCategoryObj, selectedMajorGroup]);
+
+  const getBucketVal = (b: MenuItemHourlyBucket) =>
+    metric === 'netSales' ? b.netSales : b.qty;
+
+  const displayedBuckets = useMemo(() => {
+    if (activeBuckets.length === 0) return [];
+    if (rangeMode === 'full24') return activeBuckets;
+
+    let minHr = 23;
+    let maxHr = 0;
+    let hasAny = false;
+    for (const b of activeBuckets) {
+      if (b.netSales > 0 || b.qty > 0) {
+        hasAny = true;
+        if (b.hour < minHr) minHr = b.hour;
+        if (b.hour > maxHr) maxHr = b.hour;
+      }
+    }
+
+    if (!hasAny) {
+      return activeBuckets.filter((b) => b.hour >= 8 && b.hour <= 21);
+    }
+
+    const paddedStart = Math.max(0, minHr - 1);
+    const paddedEnd = Math.min(23, maxHr + 1);
+    return activeBuckets.filter((b) => b.hour >= paddedStart && b.hour <= paddedEnd);
+  }, [activeBuckets, rangeMode]);
+
+  // Active hours for the Hour × Category Matrix (derived from combined hourly data)
+  const matrixHours = useMemo(() => {
+    const allHours = data?.hourly ?? [];
+    if (allHours.length === 0) return [];
+    if (rangeMode === 'full24') return allHours.map((b) => b.hour);
+
+    let minHr = 23;
+    let maxHr = 0;
+    let hasAny = false;
+    for (const b of allHours) {
+      if (b.netSales > 0 || b.qty > 0) {
+        hasAny = true;
+        if (b.hour < minHr) minHr = b.hour;
+        if (b.hour > maxHr) maxHr = b.hour;
+      }
+    }
+    if (!hasAny) return Array.from({ length: 14 }, (_, idx) => idx + 8);
+    const start = Math.max(0, minHr);
+    const end = Math.min(23, maxHr);
+    return Array.from({ length: end - start + 1 }, (_, idx) => start + idx);
+  }, [data, rangeMode]);
+
+  const hourlyStats = useMemo(() => {
+    if (activeBuckets.length === 0) {
+      return {
+        totalVal: 0,
+        activeHoursCount: 0,
+        peakHour: null as number | null,
+        peakVal: 0,
+        peakSharePct: 0,
+        rushStartHour: null as number | null,
+        rushVal: 0,
+        rushSharePct: 0,
+        axisMax: 100,
+        ticks: [100, 75, 50, 25, 0],
+      };
+    }
+
+    let totalVal = 0;
+    let activeHoursCount = 0;
+    let peakHour: number | null = null;
+    let peakVal = 0;
+
+    for (const b of activeBuckets) {
+      const val = getBucketVal(b);
+      totalVal += val;
+      if (val > 0) activeHoursCount += 1;
+      if (val > peakVal) {
+        peakVal = val;
+        peakHour = b.hour;
+      }
+    }
+
+    let rushStartHour: number | null = null;
+    let rushVal = 0;
+    for (let h = 0; h <= 21; h += 1) {
+      const b0 = activeBuckets[h];
+      const b1 = activeBuckets[h + 1];
+      const b2 = activeBuckets[h + 2];
+      if (!b0 || !b1 || !b2) continue;
+      const sum3 = getBucketVal(b0) + getBucketVal(b1) + getBucketVal(b2);
+      if (sum3 > rushVal) {
+        rushVal = sum3;
+        rushStartHour = h;
+      }
+    }
+
+    const { axisMax, ticks } = computeNiceAxisScale(peakVal);
+
+    return {
+      totalVal,
+      activeHoursCount,
+      peakHour,
+      peakVal,
+      peakSharePct: totalVal > 0 ? (peakVal / totalVal) * 100 : 0,
+      rushStartHour,
+      rushVal,
+      rushSharePct: totalVal > 0 ? (rushVal / totalVal) * 100 : 0,
+      axisMax,
+      ticks,
+    };
+  }, [activeBuckets, metric]);
+
+  const rushWindowLabel =
+    hourlyStats.rushStartHour !== null
+      ? `${formatHourRange(hourlyStats.rushStartHour).split(' – ')[0]} – ${
+          formatHourRange(hourlyStats.rushStartHour + 2).split(' – ')[1]
+        }`
+      : '—';
+
+  const formatMetricVal = (val: number) =>
+    metric === 'netSales' ? `₱${formatMoney(val)}` : `${formatQty(val)} pcs`;
+
+  const totalMetricAllCategories = useMemo(() => {
+    return categories.reduce(
+      (sum, cat) => sum + (metric === 'netSales' ? cat.totalNetSales : cat.totalQty),
+      0
+    );
+  }, [categories, metric]);
+
+  return (
+    <div className="menuitem-flat-panel p-3 p-md-4 promo-hourly-card">
+      <div className="d-flex flex-column flex-xl-row align-items-xl-center justify-content-between gap-3 pb-3 mb-3 border-bottom">
+        <div>
+          <div className="d-flex align-items-center gap-2 flex-wrap">
+            <Clock size={18} className="bom-charcoal-text" />
+            <h3 className="h6 fw-bold mb-0 bom-main-heading">
+              Hourly Sold Trend &amp; Performance
+            </h3>
+            <span className="menuitem-meta-pill">
+              {loadedFilters.locationName === 'ALL'
+                ? 'ALL STORES (Consolidated)'
+                : loadedFilters.locationName}
+            </span>
+            {activeCategoryObj ? (
+              <span className="menuitem-meta-pill">
+                Category: <strong>{activeCategoryObj.categoryName}</strong>
+              </span>
+            ) : (
+              selectedMajorGroup && (
+                <span className="menuitem-meta-pill">
+                  Major Group: <strong>{selectedMajorGroup}</strong>
+                </span>
+              )
+            )}
+            {formatDataSourceLabel(data?.dataSource) && (
+              <span className="menuitem-meta-pill">
+                {formatDataSourceLabel(data?.dataSource)}
+              </span>
+            )}
+          </div>
+          <p className="menuitem-chart-subtext mb-0 mt-1">
+            Intraday menu item sales (Sold ₱) and quantity velocity by transaction hour (
+            <code>TRANSDATETIME</code>), broken down by Sales Target categories.
+          </p>
+        </div>
+
+        <div className="d-flex flex-wrap align-items-center gap-2">
+          {/* Chart vs Hour × Category Matrix Switch */}
+          {categories.length > 0 && (
+            <div className="btn-group btn-group-sm" role="group" aria-label="Hourly View Mode">
+              <button
+                type="button"
+                className={`btn ${
+                  viewMode === 'chart' ? 'menuitem-seg-btn-active' : 'menuitem-seg-btn'
+                }`}
+                onClick={() => setViewMode('chart')}
+              >
+                Hourly Chart
+              </button>
+              <button
+                type="button"
+                className={`btn ${
+                  viewMode === 'matrix' ? 'menuitem-seg-btn-active' : 'menuitem-seg-btn'
+                }`}
+                onClick={() => setViewMode('matrix')}
+              >
+                Hour × Category
+              </button>
+            </div>
+          )}
+
+          <div className="btn-group btn-group-sm" role="group" aria-label="Hourly Range">
+            <button
+              type="button"
+              className={`btn ${
+                rangeMode === 'active' ? 'menuitem-seg-btn-active' : 'menuitem-seg-btn'
+              }`}
+              onClick={() => onChangeRangeMode('active')}
+            >
+              Active Hours
+            </button>
+            <button
+              type="button"
+              className={`btn ${
+                rangeMode === 'full24' ? 'menuitem-seg-btn-active' : 'menuitem-seg-btn'
+              }`}
+              onClick={() => onChangeRangeMode('full24')}
+            >
+              Full 24h
+            </button>
+          </div>
+
+          <div className="btn-group btn-group-sm" role="group" aria-label="Hourly Metric">
+            <button
+              type="button"
+              className={`btn ${
+                metric === 'netSales' ? 'menuitem-seg-btn-active' : 'menuitem-seg-btn'
+              }`}
+              onClick={() => onChangeMetric('netSales')}
+            >
+              Sold / Net Sales (₱)
+            </button>
+            <button
+              type="button"
+              className={`btn ${
+                metric === 'qty' ? 'menuitem-seg-btn-active' : 'menuitem-seg-btn'
+              }`}
+              onClick={() => onChangeMetric('qty')}
+            >
+              Qty Sold
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {loading && (
+        <div className="text-center py-4 text-secondary">
+          <span className="spinner-border spinner-border-sm text-primary me-2" role="status" />
+          Loading hourly menu item sales velocity...
+        </div>
+      )}
+
+      {!loading && error && (
+        <div className="alert alert-danger py-2 px-3 small mb-0 d-flex align-items-center justify-content-between gap-2 rounded-3">
+          <span>{error}</span>
+          <button type="button" className="btn btn-sm btn-outline-danger" onClick={onRetry}>
+            Retry
+          </button>
+        </div>
+      )}
+
+      {!loading && !error && data && !data.supported && (
+        <div className="alert alert-secondary py-2 px-3 small mb-0 rounded-3">
+          {data.reason || 'Hourly breakdown requires TRANSDATETIME data in dbo.dts_details.'}
+        </div>
+      )}
+
+      {!loading && !error && data && data.supported && (
+        <>
+          {/* Sales Target Category Filter Pill Strip (DONUT, J.CLUB, J.POPS, BEVERAGE, J.COOL, PASTRY PASTA, FOOD, BREWBOX) */}
+          {categories.length > 0 && (
+            <div
+              className="promo-hourly-pill-strip mb-3"
+              role="tablist"
+              aria-label="Filter Hourly Trend by Sales Target Category"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={selectedCategoryCode === 'ALL'}
+                className={`promo-hourly-pill ${selectedCategoryCode === 'ALL' ? 'is-active' : ''}`}
+                onClick={() => {
+                  setSelectedCategoryCode('ALL');
+                  if (viewMode === 'matrix') setViewMode('chart');
+                }}
+              >
+                All Categories
+              </button>
+              {categories.map((cat) => {
+                const catVal = metric === 'netSales' ? cat.totalNetSales : cat.totalQty;
+                const catShare =
+                  totalMetricAllCategories > 0 ? (catVal / totalMetricAllCategories) * 100 : 0;
+                const isActive = selectedCategoryCode === cat.categoryCode;
+                return (
+                  <button
+                    key={cat.categoryCode}
+                    type="button"
+                    role="tab"
+                    aria-selected={isActive}
+                    className={`promo-hourly-pill ${isActive ? 'is-active' : ''}`}
+                    onClick={() => {
+                      setSelectedCategoryCode((curr) =>
+                        curr === cat.categoryCode ? 'ALL' : cat.categoryCode
+                      );
+                      setViewMode('chart');
+                    }}
+                    title={`${cat.categoryName}: ${formatMetricVal(catVal)} (${catShare.toFixed(1)}%)`}
+                  >
+                    <span>{cat.categoryName}</span>
+                    <span className="promo-hourly-pill-code">{catShare.toFixed(1)}%</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {viewMode === 'chart' ? (
+            <>
+              <div className="promo-hourly-kpi-strip mb-3">
+                <div className="promo-yoy-kpi-item">
+                  <span className="promo-yoy-kpi-label">
+                    Peak Hour {activeCategoryObj ? `(${activeCategoryObj.categoryName})` : ''}
+                  </span>
+                  <span className="promo-yoy-kpi-value">
+                    {hourlyStats.peakHour !== null ? formatHourRange(hourlyStats.peakHour) : '—'}
+                  </span>
+                  <span className="promo-yoy-kpi-sub">{formatMetricVal(hourlyStats.peakVal)}</span>
+                </div>
+
+                <div className="promo-yoy-kpi-item">
+                  <span className="promo-yoy-kpi-label">Peak Share of Day</span>
+                  <span className="promo-yoy-kpi-value">{hourlyStats.peakSharePct.toFixed(1)}%</span>
+                  <span className="promo-yoy-kpi-sub">
+                    of {formatMetricVal(hourlyStats.totalVal)} total
+                  </span>
+                </div>
+
+                <div className="promo-yoy-kpi-item">
+                  <span className="promo-yoy-kpi-label">Top 3-Hour Rush Window</span>
+                  <span className="promo-yoy-kpi-value">{rushWindowLabel}</span>
+                  <span className="promo-yoy-kpi-sub">
+                    {formatMetricVal(hourlyStats.rushVal)} ({hourlyStats.rushSharePct.toFixed(1)}% of
+                    day)
+                  </span>
+                </div>
+
+                <div className="promo-yoy-kpi-item">
+                  <span className="promo-yoy-kpi-label">Active Selling Hours</span>
+                  <span className="promo-yoy-kpi-value">
+                    {hourlyStats.activeHoursCount} / 24 hrs
+                  </span>
+                  <span className="promo-yoy-kpi-sub">
+                    Showing {displayedBuckets.length} hour slot(s)
+                  </span>
+                </div>
+              </div>
+
+              {hourlyStats.totalVal <= 0 ? (
+                <div className="text-center py-4 text-secondary small">
+                  No timestamped menu item sales recorded for{' '}
+                  {activeCategoryObj ? activeCategoryObj.categoryName : 'the selected scope'}.
+                </div>
+              ) : (
+                <div className="menuitem-chart-stage">
+                  <div className="menuitem-chart-layout">
+                    <div className="menuitem-yaxis-col" aria-hidden="true">
+                      {hourlyStats.ticks.map((tickVal, idx) => (
+                        <div key={idx} className="menuitem-yaxis-label">
+                          {formatAxisTick(tickVal, metric)}
+                        </div>
+                      ))}
+                    </div>
+
+                    <div className="menuitem-trend-bars-scroll">
+                      <div
+                        className="menuitem-plot-canvas"
+                        style={{
+                          minWidth: `${Math.max(displayedBuckets.length * 44, 320)}px`,
+                        }}
+                      >
+                        <div className="menuitem-gridlines-layer" aria-hidden="true">
+                          {hourlyStats.ticks.map((_, idx) => (
+                            <div
+                              key={idx}
+                              className={`menuitem-gridline-row ${
+                                idx === hourlyStats.ticks.length - 1 ? 'baseline' : ''
+                              }`}
+                            />
+                          ))}
+                        </div>
+
+                        <div className="menuitem-trend-bars-grid promo-hourly-bars">
+                          {displayedBuckets.map((bucket, idx) => {
+                            const val = getBucketVal(bucket);
+                            const heightPct =
+                              hourlyStats.axisMax > 0
+                                ? Math.min(
+                                    100,
+                                    Math.max((val / hourlyStats.axisMax) * 100, val > 0 ? 4 : 0)
+                                  )
+                                : 0;
+                            const sharePct =
+                              hourlyStats.totalVal > 0 ? (val / hourlyStats.totalVal) * 100 : 0;
+                            const isPeak =
+                              hourlyStats.peakHour !== null && bucket.hour === hourlyStats.peakHour;
+                            const isHovered = hoveredHour === bucket.hour;
+                            const tooltipAlignClass =
+                              idx <= 1
+                                ? 'align-left'
+                                : idx >= displayedBuckets.length - 2
+                                ? 'align-right'
+                                : 'align-center';
+
+                            return (
+                              <div
+                                key={bucket.hour}
+                                className={`menuitem-trend-bar-col promo-hourly-bar-col ${
+                                  isPeak ? 'is-peak' : ''
+                                } ${isHovered ? 'hovered' : ''}`}
+                                tabIndex={0}
+                                onMouseEnter={() => setHoveredHour(bucket.hour)}
+                                onMouseLeave={() => setHoveredHour(null)}
+                                onFocus={() => setHoveredHour(bucket.hour)}
+                                onBlur={() => setHoveredHour(null)}
+                              >
+                                {isHovered && (
+                                  <div
+                                    className={`menuitem-bar-floating-tooltip ${tooltipAlignClass}`}
+                                    role="tooltip"
+                                  >
+                                    <div className="menuitem-tooltip-header">
+                                      <span>
+                                        {formatHourRange(bucket.hour)}
+                                        {activeCategoryObj ? ` • ${activeCategoryObj.categoryName}` : ''}
+                                      </span>
+                                      {isPeak && (
+                                        <span className="menuitem-tooltip-peak-tag">PEAK</span>
+                                      )}
+                                    </div>
+                                    <div className="menuitem-tooltip-row">
+                                      <span>Qty Sold</span>
+                                      <strong>{formatQty(bucket.qty)}</strong>
+                                    </div>
+                                    <div className="menuitem-tooltip-row">
+                                      <span>Amt Total (Gross)</span>
+                                      <strong>₱{formatMoney(bucket.grossAmount)}</strong>
+                                    </div>
+                                    <div className="menuitem-tooltip-row">
+                                      <span>Discount</span>
+                                      <strong>₱{formatMoney(bucket.itemDiscount)}</strong>
+                                    </div>
+                                    <div className="menuitem-tooltip-row">
+                                      <span>Share of Day</span>
+                                      <strong>{sharePct.toFixed(1)}%</strong>
+                                    </div>
+                                    <div className="menuitem-tooltip-row menuitem-tooltip-net">
+                                      <span>Net Sales</span>
+                                      <strong>₱{formatMoney(bucket.netSales)}</strong>
+                                    </div>
+                                  </div>
+                                )}
+
+                                <div className="menuitem-bar-plot-slot">
+                                  <div
+                                    className={`menuitem-trend-bar-fill ${
+                                      isPeak ? 'promo-hourly-bar-peak' : 'promo-hourly-bar-normal'
+                                    }`}
+                                    style={{ height: `${heightPct}%` }}
+                                  />
+                                </div>
+
+                                <div
+                                  className={`menuitem-trend-bar-label ${isPeak ? 'fw-bold' : ''}`}
+                                  title={formatHourRange(bucket.hour)}
+                                >
+                                  {formatHourShort(bucket.hour)}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* Compact Sales Target Category Breakdown Table (click any row to isolate on chart) */}
+              {categories.length > 0 && (
+                <div className="mt-3">
+                  <div className="d-flex align-items-center justify-content-between gap-2 mb-2">
+                    <span className="menuitem-chart-subtext fw-semibold">
+                      Sales Target Category Breakdown (click any category to filter the hourly chart)
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-outline-secondary py-0 px-2"
+                      onClick={() => setViewMode('matrix')}
+                    >
+                      Open Hour × Category Table
+                    </button>
+                  </div>
+                  <div className="promo-yoy-table-box">
+                    <div className="table-responsive">
+                      <table className="table align-middle mb-0 bom-data-table menuitem-summary-table promo-yoy-summary-table">
+                        <thead>
+                          <tr>
+                            <th>CATEGORY</th>
+                            <th className="text-center">PEAK HOUR</th>
+                            <th className="text-end">QTY SOLD</th>
+                            <th className="text-end">SOLD / NET SALES (₱)</th>
+                            <th className="text-end" style={{ width: '175px' }}>
+                              % SHARE
+                            </th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {categories.map((cat) => {
+                            const isSelected = selectedCategoryCode === cat.categoryCode;
+                            const catVal = metric === 'netSales' ? cat.totalNetSales : cat.totalQty;
+                            const sharePct =
+                              totalMetricAllCategories > 0
+                                ? (catVal / totalMetricAllCategories) * 100
+                                : 0;
+                            // Compute peak hour for the active metric
+                            let catPeakHour: number | null = null;
+                            let catPeakVal = 0;
+                            for (const slot of cat.hourly) {
+                              const v = getBucketVal(slot);
+                              if (v > catPeakVal) {
+                                catPeakVal = v;
+                                catPeakHour = slot.hour;
+                              }
+                            }
+                            return (
+                              <tr
+                                key={cat.categoryCode}
+                                className={isSelected ? 'promo-yoy-latest-row' : ''}
+                                style={{ cursor: 'pointer' }}
+                                onClick={() =>
+                                  setSelectedCategoryCode((curr) =>
+                                    curr === cat.categoryCode ? 'ALL' : cat.categoryCode
+                                  )
+                                }
+                              >
+                                <td className="fw-bold bom-charcoal-text text-nowrap">
+                                  {cat.categoryName}
+                                  {isSelected && (
+                                    <span className="promo-compare-leader-badge ms-2">ACTIVE</span>
+                                  )}
+                                </td>
+                                <td className="text-center text-nowrap small">
+                                  {catPeakHour !== null ? (
+                                    <span className="menuitem-meta-pill py-0 px-2">
+                                      {formatHourRange(catPeakHour)}
+                                    </span>
+                                  ) : (
+                                    <span className="menuitem-cell-zero">—</span>
+                                  )}
+                                </td>
+                                <td
+                                  className={`num-cell ${
+                                    isZeroValue(cat.totalQty)
+                                      ? 'menuitem-cell-zero'
+                                      : 'fw-semibold'
+                                  }`}
+                                >
+                                  {formatQty(cat.totalQty)}
+                                </td>
+                                <td
+                                  className={`num-cell ${
+                                    isZeroValue(cat.totalNetSales)
+                                      ? 'menuitem-cell-zero'
+                                      : 'fw-bold bom-charcoal-text'
+                                  }`}
+                                >
+                                  ₱{formatMoney(cat.totalNetSales)}
+                                </td>
+                                <td className="num-cell">
+                                  <div className="promo-inline-share-wrap">
+                                    <span className="menuitem-secondary-cell fw-semibold">
+                                      {sharePct.toFixed(1)}%
+                                    </span>
+                                    <div className="promo-inline-share-track" aria-hidden="true">
+                                      <div
+                                        className="promo-inline-share-fill"
+                                        style={{
+                                          width: `${Math.min(
+                                            100,
+                                            Math.max(sharePct, sharePct > 0 ? 3 : 0)
+                                          )}%`,
+                                        }}
+                                      />
+                                    </div>
+                                  </div>
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </>
+          ) : (
+            /* HOUR × CATEGORY MATRIX VIEW */
+            <div className="promo-yoy-table-box">
+              <div className="table-responsive rof-grid-scroll-container">
+                <table className="table align-middle mb-0 bom-data-table menuitem-summary-table promo-yoy-summary-table">
+                  <thead>
+                    <tr>
+                      <th className="text-nowrap">HOUR</th>
+                      {categories.map((cat) => (
+                        <th key={cat.categoryCode} className="text-end text-nowrap">
+                          {cat.categoryName}
+                        </th>
+                      ))}
+                      <th className="text-end text-nowrap">
+                        TOTAL {metric === 'netSales' ? '(₱)' : '(QTY)'}
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {matrixHours.map((hr) => {
+                      const hourTotalSlot = data.hourly[hr];
+                      const rowTotal = hourTotalSlot ? getBucketVal(hourTotalSlot) : 0;
+                      const isPeakRow =
+                        hourlyStats.peakHour !== null &&
+                        selectedCategoryCode === 'ALL' &&
+                        hr === hourlyStats.peakHour;
+                      return (
+                        <tr key={hr} className={isPeakRow ? 'promo-yoy-latest-row' : ''}>
+                          <td className="fw-semibold bom-charcoal-text text-nowrap">
+                            {formatHourRange(hr)}
+                            {isPeakRow && (
+                              <span className="promo-compare-leader-badge ms-1">PEAK</span>
+                            )}
+                          </td>
+                          {categories.map((cat) => {
+                            const slot = cat.hourly[hr];
+                            const val = slot ? getBucketVal(slot) : 0;
+                            return (
+                              <td
+                                key={cat.categoryCode}
+                                className={`num-cell ${
+                                  isZeroValue(val) ? 'menuitem-cell-zero' : ''
+                                }`}
+                              >
+                                {metric === 'netSales' ? `₱${formatMoney(val)}` : formatQty(val)}
+                              </td>
+                            );
+                          })}
+                          <td className="num-cell fw-bold bom-charcoal-text">
+                            {metric === 'netSales'
+                              ? `₱${formatMoney(rowTotal)}`
+                              : formatQty(rowTotal)}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                    <tr className="rof-total-row fw-bold">
+                      <td className="bom-charcoal-text">TOTAL</td>
+                      {categories.map((cat) => {
+                        const totalVal = metric === 'netSales' ? cat.totalNetSales : cat.totalQty;
+                        return (
+                          <td key={cat.categoryCode} className="num-cell bom-charcoal-text">
+                            {metric === 'netSales'
+                              ? `₱${formatMoney(totalVal)}`
+                              : formatQty(totalVal)}
+                          </td>
+                        );
+                      })}
+                      <td className="num-cell bom-charcoal-text">
+                        {metric === 'netSales'
+                          ? `₱${formatMoney(totalMetricAllCategories)}`
+                          : formatQty(totalMetricAllCategories)}
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+        </>
+      )}
+    </div>
   );
 }

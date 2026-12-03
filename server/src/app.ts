@@ -17,6 +17,7 @@ import { systemSalesRouter } from './modules/systemsales/systemsales.routes.js';
 import { promotionsRouter } from './modules/promotions/promotions.routes.js';
 import { salesTargetRouter } from './modules/salestarget/salestarget.routes.js';
 import { financeInsightRouter } from './modules/financeinsight/financeinsight.routes.js';
+import { announcementsRouter } from './modules/announcements/announcements.routes.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -42,6 +43,7 @@ app.get('/api', (_request, response) => {
 app.use('/api/health', healthRouter);
 app.use('/api/auth', authRouter);
 app.use('/api/admin', adminRouter);
+app.use('/api/announcements', announcementsRouter);
 app.use('/api/reports/bom', requireAuth, requireModuleAccess('bom'), bomRouter);
 app.use('/api/reports/rof', requireAuth, requireModuleAccess('rof'), rofRouter);
 app.use('/api/reports/deposit', requireAuth, requireModuleAccess('deposit'), depositRouter);

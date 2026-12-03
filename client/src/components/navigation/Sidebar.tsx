@@ -10,6 +10,7 @@ import {
   FileBarChart,
   LayoutDashboard,
   LogOut,
+  Megaphone,
   Menu,
   Moon,
   ReceiptText,
@@ -35,6 +36,7 @@ export type Page =
   | 'tender-listing'
   | 'rof'
   | 'deposit'
+  | 'announcements'
   | 'user-management';
 
 export type Theme = 'light' | 'dark';
@@ -165,6 +167,7 @@ export function Sidebar({
   const showReportsSection = canSee('bom') || canSee('system-sales') || canSee('sales-target');
   const showMarketingSection = canSee('promotions') || canSee('menu-item');
   const showFinanceSection = canSee('rof') || canSee('deposit');
+  const showCommunicationsSection = canSee('announcements');
 
   return (
     <aside className={`app-sidebar bg-white border-end d-flex flex-column flex-shrink-0 ${collapsed ? 'collapsed' : ''}`}>
@@ -218,11 +221,11 @@ export function Sidebar({
 
         {showMarketingSection && (
           <SidebarSection title="MARKETING" collapsed={collapsed}>
-            {canSee('promotions') && (
-              <NavItem label="Promotions" page="promotions" icon={<Tag size={18} />} activePage={activePage} collapsed={collapsed} onNavigate={onNavigate} />
-            )}
             {canSee('menu-item') && (
               <NavItem label="Menu Item" page="menu-item" icon={<Menu size={18} />} activePage={activePage} collapsed={collapsed} onNavigate={onNavigate} />
+            )}
+            {canSee('promotions') && (
+              <NavItem label="Promotions" page="promotions" icon={<Tag size={18} />} activePage={activePage} collapsed={collapsed} onNavigate={onNavigate} />
             )}
           </SidebarSection>
         )}
@@ -240,6 +243,21 @@ export function Sidebar({
                 activePage={activePage}
                 collapsed={collapsed}
                 badgeCount={depositPendingBadge}
+                onNavigate={onNavigate}
+              />
+            )}
+          </SidebarSection>
+        )}
+
+        {showCommunicationsSection && (
+          <SidebarSection title="COMMUNICATIONS" collapsed={collapsed}>
+            {canSee('announcements') && (
+              <NavItem
+                label="Announcements"
+                page="announcements"
+                icon={<Megaphone size={18} />}
+                activePage={activePage}
+                collapsed={collapsed}
                 onNavigate={onNavigate}
               />
             )}
