@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { Check, ChevronDown, Search, X } from 'lucide-react';
 
 export interface StoreSearchOption {
   LOCATIONID: number;
@@ -259,6 +260,314 @@ export function StoreSearchSelect({
             })
           )}
         </ul>
+      )}
+    </div>
+  );
+}
+
+interface StoreMultiSelectProps {
+  id: string;
+  stores: StoreSearchOption[];
+  /** Selected LOCATIONNAME values. Empty array `[]` represents ALL STORES. */
+  value: string[];
+  onChange: (locationNames: string[]) => void;
+  disabled?: boolean;
+  /** Classes applied to the trigger button so it matches surrounding filter styling */
+  inputClassName?: string;
+  /** Label shown when value is empty (`[]`) */
+  allOptionLabel?: string;
+  /** Placeholder inside the dropdown search box */
+  searchPlaceholder?: string;
+}
+
+/**
+ * Searchable multi-select checkbox combobox for selecting one, multiple, or ALL stores.
+ * Mirrors PromotionCatalogMultiSelect UX & styling; empty array (`[]`) represents ALL STORES.
+ */
+export function StoreMultiSelect({
+  id,
+  stores,
+  value,
+  onChange,
+  disabled = false,
+  inputClassName = 'form-select',
+  allOptionLabel = 'ALL STORES (Consolidated)',
+  searchPlaceholder = 'Search store code (e.g. MOA), name, or ref...',
+}: StoreMultiSelectProps) {
+  const [query, setQuery] = useState<string>('');
+  const [isOpen, setIsOpen] = useState<boolean>(false);
+
+  const wrapperRef = useRef<HTMLDivElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+
+  const selectedSet = useMemo(() => new Set(value), [value]);
+  const storeMap = useMemo(
+    () => new Map(stores.map((s) => [s.LOCATIONNAME, s])),
+    [stores]
+  );
+
+  const selectedStores = useMemo(
+    () =>
+      value.map(
+        (loc) =>
+          storeMap.get(loc) ?? {
+            LOCATIONID: -1,
+            LOCATIONNAME: loc,
+            ORGLOCATIONREF: loc,
+          }
+      ),
+    [value, storeMap]
+  );
+
+  const trimmedQuery = query.trim().toLowerCase();
+
+  const filteredStores = useMemo(() => {
+    if (!trimmedQuery) return stores;
+    return stores
+      .map((s) => ({ store: s, score: scoreStore(s, trimmedQuery) }))
+      .filter((x) => x.score >= 0)
+      .sort((a, b) => a.score - b.score || a.store.LOCATIONNAME.localeCompare(b.store.LOCATIONNAME))
+      .map((x) => x.store);
+  }, [stores, trimmedQuery]);
+
+  // Close when clicking outside
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleMouseDown = (e: MouseEvent) => {
+      if (wrapperRef.current && !wrapperRef.current.contains(e.target as Node)) {
+        setIsOpen(false);
+        setQuery('');
+      }
+    };
+    document.addEventListener('mousedown', handleMouseDown);
+    return () => document.removeEventListener('mousedown', handleMouseDown);
+  }, [isOpen]);
+
+  // Focus search input when opening
+  useEffect(() => {
+    if (isOpen) {
+      requestAnimationFrame(() => searchInputRef.current?.focus());
+    }
+  }, [isOpen]);
+
+  const toggleStore = (locationName: string) => {
+    if (selectedSet.has(locationName)) {
+      onChange(value.filter((loc) => loc !== locationName));
+    } else {
+      onChange([...value, locationName]);
+    }
+  };
+
+  const handleSelectFiltered = () => {
+    if (filteredStores.length === 0) return;
+    const next = new Set(value);
+    for (const s of filteredStores) {
+      next.add(s.LOCATIONNAME);
+    }
+    onChange(Array.from(next));
+  };
+
+  const handleClearAll = () => {
+    onChange([]);
+  };
+
+  const handleKeyDown = (e: KeyboardEvent<HTMLElement>) => {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      setIsOpen(false);
+      setQuery('');
+    }
+  };
+
+  const summaryLabel =
+    stores.length === 0
+      ? 'Loading stores...'
+      : value.length === 0
+      ? allOptionLabel
+      : value.length === 1
+      ? formatStoreLabel(selectedStores[0]!)
+      : `${value.length} Stores Selected`;
+
+  const listboxId = `${id}-listbox`;
+
+  return (
+    <div
+      className="store-search-select promo-multiselect"
+      ref={wrapperRef}
+      onKeyDown={handleKeyDown}
+    >
+      <div className="promo-multiselect-trigger-wrap">
+        <button
+          id={id}
+          type="button"
+          role="combobox"
+          aria-expanded={isOpen}
+          aria-controls={listboxId}
+          aria-haspopup="listbox"
+          disabled={disabled || stores.length === 0}
+          className={`${inputClassName} promo-multiselect-trigger ${
+            value.length > 0 ? 'has-selection' : ''
+          }`}
+          onClick={() => !(disabled || stores.length === 0) && setIsOpen((prev) => !prev)}
+          title={
+            value.length > 1
+              ? selectedStores.map((s) => formatStoreLabel(s)).join(', ')
+              : summaryLabel
+          }
+        >
+          <span className="promo-multiselect-summary text-truncate">{summaryLabel}</span>
+          <span className="promo-multiselect-indicators">
+            {value.length > 1 && (
+              <span className="promo-multiselect-count-badge">{value.length}</span>
+            )}
+            <ChevronDown
+              size={14}
+              className={`promo-multiselect-chevron ${isOpen ? 'is-open' : ''}`}
+              aria-hidden="true"
+            />
+          </span>
+        </button>
+
+        {value.length > 0 && !disabled && (
+          <button
+            type="button"
+            className="promo-multiselect-inline-clear"
+            onClick={(e) => {
+              e.stopPropagation();
+              handleClearAll();
+            }}
+            title="Reset to ALL STORES"
+            aria-label="Clear selected stores"
+          >
+            <X size={13} />
+          </button>
+        )}
+      </div>
+
+      {isOpen && (
+        <div className="promo-multiselect-dropdown" id={listboxId}>
+          {/* Search Bar */}
+          <div className="promo-multiselect-search-row">
+            <Search size={14} className="promo-multiselect-search-icon" aria-hidden="true" />
+            <input
+              ref={searchInputRef}
+              type="text"
+              className="form-control form-control-sm promo-multiselect-search-input"
+              placeholder={searchPlaceholder}
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              aria-label="Search stores"
+            />
+            {query && (
+              <button
+                type="button"
+                className="promo-multiselect-search-clear"
+                onClick={() => setQuery('')}
+                aria-label="Clear store search query"
+              >
+                <X size={12} />
+              </button>
+            )}
+          </div>
+
+          {/* Quick Actions */}
+          <div className="promo-multiselect-actions">
+            <button
+              type="button"
+              className={`promo-multiselect-action-btn ${value.length === 0 ? 'is-active' : ''}`}
+              onClick={handleClearAll}
+            >
+              All Stores
+            </button>
+            {trimmedQuery && filteredStores.length > 0 && (
+              <button
+                type="button"
+                className="promo-multiselect-action-btn"
+                onClick={handleSelectFiltered}
+              >
+                Select Matching ({filteredStores.length})
+              </button>
+            )}
+            {value.length > 0 && (
+              <button
+                type="button"
+                className="promo-multiselect-action-btn text-danger ms-auto"
+                onClick={handleClearAll}
+              >
+                Clear ({value.length})
+              </button>
+            )}
+          </div>
+
+          {/* Removable Selected Chips inside Dropdown */}
+          {selectedStores.length > 0 && (
+            <div className="promo-multiselect-chips" aria-label="Selected stores">
+              {selectedStores.map((store) => (
+                <span key={store.LOCATIONNAME} className="promo-multiselect-chip">
+                  <span
+                    className="promo-multiselect-chip-text"
+                    title={formatStoreLabel(store)}
+                  >
+                    {getStoreCode(store.LOCATIONNAME)}
+                  </span>
+                  <button
+                    type="button"
+                    className="promo-multiselect-chip-remove"
+                    onClick={() => toggleStore(store.LOCATIONNAME)}
+                    aria-label={`Remove ${store.LOCATIONNAME}`}
+                  >
+                    <X size={11} />
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
+
+          {/* Checkbox List */}
+          <ul className="promo-multiselect-list" role="listbox" aria-multiselectable="true">
+            {!trimmedQuery && (
+              <li
+                role="option"
+                aria-selected={value.length === 0}
+                className={`promo-multiselect-option promo-multiselect-all-opt ${
+                  value.length === 0 ? 'selected' : ''
+                }`}
+                onClick={handleClearAll}
+              >
+                <span className={`promo-multiselect-checkbox ${value.length === 0 ? 'checked' : ''}`}>
+                  {value.length === 0 && <Check size={11} strokeWidth={3} />}
+                </span>
+                <span className="store-search-option-code">ALL</span>
+                <span className="store-search-option-label">{allOptionLabel}</span>
+              </li>
+            )}
+
+            {filteredStores.length === 0 ? (
+              <li className="store-search-empty">
+                No store matches “{query.trim()}”
+              </li>
+            ) : (
+              filteredStores.map((s) => {
+                const isSelected = selectedSet.has(s.LOCATIONNAME);
+                return (
+                  <li
+                    key={s.LOCATIONID}
+                    role="option"
+                    aria-selected={isSelected}
+                    className={`promo-multiselect-option ${isSelected ? 'selected' : ''}`}
+                    onClick={() => toggleStore(s.LOCATIONNAME)}
+                  >
+                    <span className={`promo-multiselect-checkbox ${isSelected ? 'checked' : ''}`}>
+                      {isSelected && <Check size={11} strokeWidth={3} />}
+                    </span>
+                    <span className="store-search-option-code">{getStoreCode(s.LOCATIONNAME)}</span>
+                    <span className="store-search-option-label">{formatStoreLabel(s)}</span>
+                  </li>
+                );
+              })
+            )}
+          </ul>
+        </div>
       )}
     </div>
   );

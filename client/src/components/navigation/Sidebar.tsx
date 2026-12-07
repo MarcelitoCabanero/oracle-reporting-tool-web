@@ -17,6 +17,7 @@ import {
   ShieldCheck,
   Sun,
   Tag,
+  Tags,
   Target,
   WalletCards,
 } from 'lucide-react';
@@ -37,7 +38,8 @@ export type Page =
   | 'rof'
   | 'deposit'
   | 'announcements'
-  | 'user-management';
+  | 'user-management'
+  | 'promo-sku-tags';
 
 export type Theme = 'light' | 'dark';
 
@@ -270,6 +272,14 @@ export function Sidebar({
               label="User Maintenance"
               page="user-management"
               icon={<ShieldCheck size={18} />}
+              activePage={activePage}
+              collapsed={collapsed}
+              onNavigate={onNavigate}
+            />
+            <NavItem
+              label="Promo SKU Tags"
+              page="promo-sku-tags"
+              icon={<Tags size={18} />}
               activePage={activePage}
               collapsed={collapsed}
               onNavigate={onNavigate}

@@ -22,7 +22,7 @@ import {
   X,
 } from 'lucide-react';
 import { useAuth } from '../auth/AuthContext';
-import { StoreSearchSelect } from '../../components/common/StoreSearchSelect';
+import { StoreMultiSelect } from '../../components/common/StoreSearchSelect';
 import {
   exportMenuItemFocToExcel,
   exportMenuItemFocToPdf,
@@ -67,7 +67,8 @@ const MENU_ITEM_SESSION_KEY = 'oracle-session-menuitem';
 
 interface MenuItemSavedSession {
   activeTab: MenuItemTab;
-  selectedLocation: string;
+  selectedLocation?: string; // Legacy single-select (migrated on load)
+  selectedLocations?: string[]; // [] = ALL STORES, non-empty = specific stores
   dateFrom: string;
   dateTo: string;
   // Tab 1: Sales Type Pivot
@@ -250,11 +251,17 @@ export function MenuItemReport() {
     () => savedSession.activeTab ?? 'sales-type'
   );
 
-  // Store list & shared filters
+  // Store list & shared filters ([] = ALL STORES)
   const [stores, setStores] = useState<StoreOption[]>([]);
-  const [selectedLocation, setSelectedLocation] = useState<string>(
-    () => savedSession.selectedLocation ?? ''
-  );
+  const [selectedLocations, setSelectedLocations] = useState<string[]>(() => {
+    if (Array.isArray(savedSession.selectedLocations)) {
+      return savedSession.selectedLocations.filter((loc) => loc && loc !== 'ALL');
+    }
+    if (savedSession.selectedLocation && savedSession.selectedLocation !== 'ALL') {
+      return [savedSession.selectedLocation];
+    }
+    return [];
+  });
   const [dateFrom, setDateFrom] = useState<string>(
     () => savedSession.dateFrom ?? yesterdayString()
   );
@@ -371,7 +378,7 @@ export function MenuItemReport() {
     try {
       const payload: MenuItemSavedSession = {
         activeTab,
-        selectedLocation,
+        selectedLocations,
         dateFrom,
         dateTo,
         salesTypeRows,
@@ -405,7 +412,7 @@ export function MenuItemReport() {
     }
   }, [
     activeTab,
-    selectedLocation,
+    selectedLocations,
     dateFrom,
     dateTo,
     salesTypeRows,
@@ -451,15 +458,21 @@ export function MenuItemReport() {
         const list = data.stores ?? [];
         setStores(list);
         if (list.length > 0 && list[0]) {
-          setSelectedLocation((current) => {
-            if (current === 'ALL') return 'ALL';
-            if (current && list.some((s) => s.LOCATIONNAME === current)) {
-              return current;
+          const validSet = new Set(list.map((s) => s.LOCATIONNAME));
+          const hasSavedSelection =
+            Array.isArray(savedSession.selectedLocations) ||
+            Boolean(savedSession.selectedLocation);
+          setSelectedLocations((current) => {
+            const validCurrent = current.filter((loc) => validSet.has(loc));
+            if (validCurrent.length > 0) return validCurrent;
+            if (list.length === 1) return [list[0].LOCATIONNAME];
+            if (!hasSavedSelection) {
+              const userStore = list.find(
+                (s) => s.LOCATIONNAME.toLowerCase() === (user?.locationName ?? '').toLowerCase()
+              );
+              if (userStore) return [userStore.LOCATIONNAME];
             }
-            const userStore = list.find(
-              (s) => s.LOCATIONNAME.toLowerCase() === (user?.locationName ?? '').toLowerCase()
-            );
-            return userStore ? userStore.LOCATIONNAME : list[0].LOCATIONNAME;
+            return [];
           });
         }
       })
@@ -472,11 +485,18 @@ export function MenuItemReport() {
     return () => {
       cancelled = true;
     };
-  }, [token, user?.locationName]);
+  }, [token, user?.locationName, savedSession.selectedLocation, savedSession.selectedLocations]);
+
+  const formatLocationsLabel = (locs: string[]) => {
+    if (locs.length === 0) return 'ALL';
+    if (locs.length === 1) return locs[0]!;
+    return `${locs.length} Stores Selected`;
+  };
 
   // Non-blocking fetcher for Hourly Sold Trend & Performance
   async function fetchMenuItemHourly(params: {
     locationName: string;
+    locationNames?: string[];
     dateFrom: string;
     dateTo: string;
   }) {
@@ -525,6 +545,7 @@ export function MenuItemReport() {
     hydratedHourlyRef.current = true;
     void fetchMenuItemHourly({
       locationName: summaryLoadedFilters.locationName,
+      locationNames: summaryLoadedFilters.locationNames,
       dateFrom: summaryLoadedFilters.dateFrom,
       dateTo: summaryLoadedFilters.dateTo,
     });
@@ -533,8 +554,8 @@ export function MenuItemReport() {
 
   // Generate Tab 1: Menu Item by Sales Type
   async function handleGenerateSalesType() {
-    if (!selectedLocation) {
-      setSalesTypeError('Please select a Store / Location.');
+    if (stores.length === 0) {
+      setSalesTypeError('Please wait for stores to load.');
       return;
     }
     if (!dateFrom || !dateTo) {
@@ -553,6 +574,9 @@ export function MenuItemReport() {
     setSalesTypeError(null);
     setSalesTypeLoading(true);
 
+    const requestLocationNames = [...selectedLocations];
+    const requestLocationLabel = formatLocationsLabel(requestLocationNames);
+
     try {
       const res = await fetch('/api/reports/menu-item/by-sales-type', {
         method: 'POST',
@@ -562,7 +586,8 @@ export function MenuItemReport() {
         },
         signal: controller.signal,
         body: JSON.stringify({
-          locationName: selectedLocation,
+          locationName: requestLocationLabel,
+          locationNames: requestLocationNames,
           dateFrom,
           dateTo,
         }),
@@ -580,7 +605,8 @@ export function MenuItemReport() {
       setSelectedSalesTypes([]);
       setSalesTypeSearch('');
       setSalesTypeLoadedFilters({
-        locationName: selectedLocation,
+        locationName: data.filters?.locationName ?? requestLocationLabel,
+        locationNames: requestLocationNames,
         dateFrom,
         dateTo,
         dataSource: data.dataSource as MenuItemDataSource | undefined,
@@ -599,8 +625,8 @@ export function MenuItemReport() {
 
   // Generate Tab 2: Menu Item Summary + Graphical Report + Hourly Sold Trend
   async function handleGenerateSummary() {
-    if (!selectedLocation) {
-      setSummaryError('Please select a Store / Location.');
+    if (stores.length === 0) {
+      setSummaryError('Please wait for stores to load.');
       return;
     }
     if (!dateFrom || !dateTo) {
@@ -620,9 +646,14 @@ export function MenuItemReport() {
     setSummaryLoading(true);
     hydratedHourlyRef.current = true;
 
+    const requestLocationNames = [...selectedLocations];
+    const requestLocationLabel = formatLocationsLabel(requestLocationNames);
+    const isMultiSelection = requestLocationNames.length === 0 || requestLocationNames.length > 1;
+
     // Kick off non-blocking Hourly Sold Trend fetch in parallel
     void fetchMenuItemHourly({
-      locationName: selectedLocation,
+      locationName: requestLocationLabel,
+      locationNames: requestLocationNames,
       dateFrom,
       dateTo,
     });
@@ -636,7 +667,8 @@ export function MenuItemReport() {
         },
         signal: controller.signal,
         body: JSON.stringify({
-          locationName: selectedLocation,
+          locationName: requestLocationLabel,
+          locationNames: requestLocationNames,
           dateFrom,
           dateTo,
         }),
@@ -659,7 +691,7 @@ export function MenuItemReport() {
       setSelectedMajorGroup('');
       setSelectedFamilyGroup('');
       setSummarySearch('');
-      if (selectedLocation === 'ALL' && loadedStoreTrend.length > 0) {
+      if (isMultiSelection && loadedStoreTrend.length > 0) {
         setTrendGranularity('store');
         setTrendSortOrder('desc');
       } else {
@@ -667,7 +699,8 @@ export function MenuItemReport() {
         setTrendSortOrder('chronological');
       }
       setSummaryLoadedFilters({
-        locationName: selectedLocation,
+        locationName: data.filters?.locationName ?? requestLocationLabel,
+        locationNames: requestLocationNames,
         dateFrom,
         dateTo,
         dataSource: data.dataSource as MenuItemDataSource | undefined,
@@ -684,10 +717,10 @@ export function MenuItemReport() {
     }
   }
 
-  // Generate Tab 3: Menu Item by FOC (REVENUECENTERNAME = 'FOC' + Marketing FOC OrderTypes)
+  // Generate Tab 3: Menu Item by FOC (REVENUECENTERNAME = 'FOC WASTE' + Marketing FOC OrderTypes)
   async function handleGenerateFoc() {
-    if (!selectedLocation) {
-      setFocError('Please select a Store / Location.');
+    if (stores.length === 0) {
+      setFocError('Please wait for stores to load.');
       return;
     }
     if (!dateFrom || !dateTo) {
@@ -706,6 +739,9 @@ export function MenuItemReport() {
     setFocError(null);
     setFocLoading(true);
 
+    const requestLocationNames = [...selectedLocations];
+    const requestLocationLabel = formatLocationsLabel(requestLocationNames);
+
     try {
       const res = await fetch('/api/reports/menu-item/by-foc', {
         method: 'POST',
@@ -715,7 +751,8 @@ export function MenuItemReport() {
         },
         signal: controller.signal,
         body: JSON.stringify({
-          locationName: selectedLocation,
+          locationName: requestLocationLabel,
+          locationNames: requestLocationNames,
           dateFrom,
           dateTo,
         }),
@@ -732,7 +769,8 @@ export function MenuItemReport() {
       setSelectedFocStoreFilter('');
       setFocSearch('');
       setFocLoadedFilters({
-        locationName: selectedLocation,
+        locationName: data.filters?.locationName ?? requestLocationLabel,
+        locationNames: requestLocationNames,
         dateFrom,
         dateTo,
         dataSource: data.dataSource as MenuItemDataSource | undefined,
@@ -956,7 +994,9 @@ export function MenuItemReport() {
   }, [summaryRows]);
 
   const isAllStoresSummaryLoaded =
-    summaryLoadedFilters?.locationName === 'ALL' && storeTrend.length > 0;
+    (summaryLoadedFilters?.locationName === 'ALL' ||
+      (summaryLoadedFilters?.locationNames?.length ?? 0) > 1) &&
+    storeTrend.length > 0;
   const effectiveTrendGranularity: TrendGranularity =
     trendGranularity === 'store' && !isAllStoresSummaryLoaded ? 'daily' : trendGranularity;
 
@@ -1266,16 +1306,14 @@ export function MenuItemReport() {
             </label>
             <div className="menuitem-input-with-icon">
               <StoreIcon size={15} className="menuitem-input-left-icon" />
-              <StoreSearchSelect
+              <StoreMultiSelect
                 id="menuitem-store-select"
                 inputClassName="form-select menuitem-filter-control"
                 stores={stores}
-                value={selectedLocation}
-                onChange={setSelectedLocation}
+                value={selectedLocations}
+                onChange={setSelectedLocations}
                 disabled={isLoadingCurrentTab}
-                includeAllOption
                 allOptionLabel="ALL STORES (Consolidated)"
-                placeholder="Type ALL, store code (e.g. MOA), or select..."
               />
             </div>
           </div>
@@ -1328,7 +1366,7 @@ export function MenuItemReport() {
                   ? handleGenerateSummary
                   : handleGenerateFoc
               }
-              disabled={isLoadingCurrentTab || !selectedLocation || !dateFrom || !dateTo}
+              disabled={isLoadingCurrentTab || stores.length === 0 || !dateFrom || !dateTo}
             >
               <RefreshCw size={15} className={isLoadingCurrentTab ? 'spin' : ''} />
               <span>
@@ -2103,6 +2141,7 @@ export function MenuItemReport() {
                 onRetry={() =>
                   void fetchMenuItemHourly({
                     locationName: summaryLoadedFilters.locationName,
+                    locationNames: summaryLoadedFilters.locationNames,
                     dateFrom: summaryLoadedFilters.dateFrom,
                     dateTo: summaryLoadedFilters.dateTo,
                   })

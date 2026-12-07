@@ -15,6 +15,11 @@ import {
   type ModuleKey,
   type StoredModuleRow,
 } from '../auth/moduleAccess.js';
+import {
+  ensurePromoSkuTagsTable,
+  fetchPromoSkuTagsByItem,
+  parseStoreScope,
+} from '../promotions/promoSkuTags.js';
 
 export const adminRouter = Router();
 
@@ -841,5 +846,331 @@ adminRouter.put('/users/:locationId/stores', async (req: AuthenticatedRequest, r
   } catch (error) {
     console.error('Admin update store assignments error:', error);
     res.status(500).json({ error: 'Failed to update store assignments.' });
+  }
+});
+
+// ============================================================================
+// PROMO SKU TAGS SETTINGS (dbo.tbl_promo_sku_tags — Campaign-Run Mappings)
+// ============================================================================
+
+const ISO_DATE_ONLY_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+async function fetchPromoCatalogWithCampaignTags(pool: sql.ConnectionPool) {
+  await ensurePromoSkuTagsTable(pool);
+
+  const colRes = await pool.request().query(`
+    SELECT COLUMN_NAME
+    FROM INFORMATION_SCHEMA.COLUMNS
+    WHERE TABLE_SCHEMA = 'dbo'
+      AND TABLE_NAME = 'dts_object'
+  `);
+  const cols = new Map<string, string>();
+  for (const row of colRes.recordset) {
+    const name = String(row.COLUMN_NAME ?? '');
+    cols.set(name.toUpperCase(), name);
+  }
+
+  const itemNumCol =
+    cols.get('ITEMNUMBER') ??
+    cols.get('OBJECTNUMBER') ??
+    cols.get('ITEMCODE') ??
+    cols.get('ITEM_NUMBER') ??
+    'itemnumber';
+  const itemNameCol =
+    cols.get('ITEMNAME') ??
+    cols.get('OBJECTNAME') ??
+    cols.get('NAME') ??
+    cols.get('DESCRIPTION') ??
+    cols.get('ITEM_NAME') ??
+    'itemname';
+  const majorCol =
+    cols.get('MAJORGROUP') ??
+    cols.get('MAJORGROUPNAME') ??
+    cols.get('MAJOR_GROUP') ??
+    'majorgroup';
+  const familyCol =
+    cols.get('FAMILYGROUP') ??
+    cols.get('FAMILYGROUPNAME') ??
+    cols.get('FAMILY_GROUP') ??
+    null;
+  const familySelect = familyCol ? `[${familyCol}] AS familyGroup` : `'Promotion' AS familyGroup`;
+
+  const [catalogRes, tagsByItem] = await Promise.all([
+    pool.request().query(`
+      SELECT DISTINCT
+        CAST([${itemNumCol}] AS VARCHAR(50)) AS itemNumber,
+        [${itemNameCol}] AS itemName,
+        [${majorCol}] AS majorGroup,
+        ${familySelect}
+      FROM dbo.dts_object
+      WHERE [${majorCol}] = 'Promotion'
+      ORDER BY [${itemNameCol}] ASC
+    `),
+    fetchPromoSkuTagsByItem(pool),
+  ]);
+
+  const seen = new Set<string>();
+  const items = catalogRes.recordset
+    .map((r) => {
+      const itemNumber = String(r.itemNumber ?? '').trim();
+      const campaigns = tagsByItem.get(itemNumber) ?? [];
+      if (itemNumber) seen.add(itemNumber);
+      return {
+        itemNumber,
+        itemName: String(r.itemName ?? '').trim(),
+        majorGroup: String(r.majorGroup ?? 'Promotion').trim(),
+        familyGroup: String(r.familyGroup ?? 'Promotion').trim(),
+        isGeneric: campaigns.length > 0,
+        campaigns,
+        inCatalog: true,
+      };
+    })
+    .filter((i) => i.itemNumber);
+
+  // Include any tagged ItemNumber not currently found in dts_object so it remains editable
+  for (const [code, campaigns] of tagsByItem.entries()) {
+    if (!seen.has(code)) {
+      items.push({
+        itemNumber: code,
+        itemName: `Promo #${code}`,
+        majorGroup: 'Promotion',
+        familyGroup: 'Promotion',
+        isGeneric: campaigns.length > 0,
+        campaigns,
+        inCatalog: false,
+      });
+    }
+  }
+
+  return items;
+}
+
+function validateCampaignTagPayload(body: unknown): ValidationResult<{
+  itemNumber: string;
+  campaignName: string;
+  dateFrom: string | null;
+  dateTo: string | null;
+  storeScope: string;
+  notes: string;
+}> {
+  const payload = body && typeof body === 'object' ? (body as Record<string, unknown>) : {};
+  const itemNumber = typeof payload.itemNumber === 'string' ? payload.itemNumber.trim() : '';
+  const campaignName = typeof payload.campaignName === 'string' ? payload.campaignName.trim() : '';
+  const rawFrom = typeof payload.dateFrom === 'string' ? payload.dateFrom.trim() : '';
+  const rawTo = typeof payload.dateTo === 'string' ? payload.dateTo.trim() : '';
+  const notes = typeof payload.notes === 'string' ? payload.notes.trim() : '';
+
+  if (!itemNumber || itemNumber.length > 50) {
+    return { ok: false, error: 'POS Item Number (1–50 characters) is required.' };
+  }
+  if (!campaignName || campaignName.length > 150) {
+    return { ok: false, error: 'Specific Campaign / Promo Name (1–150 characters) is required.' };
+  }
+  if (rawFrom && !ISO_DATE_ONLY_RE.test(rawFrom)) {
+    return { ok: false, error: 'Date From must be YYYY-MM-DD or left blank.' };
+  }
+  if (rawTo && !ISO_DATE_ONLY_RE.test(rawTo)) {
+    return { ok: false, error: 'Date To must be YYYY-MM-DD or left blank.' };
+  }
+  if ((rawFrom && !rawTo) || (!rawFrom && rawTo)) {
+    return { ok: false, error: 'Provide both Date From and Date To, or leave both blank.' };
+  }
+  if (rawFrom && rawTo && rawTo < rawFrom) {
+    return { ok: false, error: 'Date To cannot be earlier than Date From.' };
+  }
+  if (notes.length > 500) {
+    return { ok: false, error: 'Notes must be 500 characters or fewer.' };
+  }
+
+  const parsedScope = parseStoreScope(
+    Array.isArray(payload.storeNames) ? payload.storeNames : payload.storeScope
+  );
+  if (parsedScope.storeScope.length > 1000) {
+    return { ok: false, error: 'Selected store list exceeds maximum length (1000 chars).' };
+  }
+
+  return {
+    ok: true,
+    data: {
+      itemNumber,
+      campaignName,
+      dateFrom: rawFrom || null,
+      dateTo: rawTo || null,
+      storeScope: parsedScope.storeScope,
+      notes,
+    },
+  };
+}
+
+/**
+ * GET /api/admin/promo-sku-tags
+ * Returns all Promotion catalog items with their mapped campaign runs + active store list.
+ */
+adminRouter.get('/promo-sku-tags', async (_req: AuthenticatedRequest, res) => {
+  try {
+    const pool = await getPool();
+    const [items, stores] = await Promise.all([
+      fetchPromoCatalogWithCampaignTags(pool),
+      fetchActiveStores(pool),
+    ]);
+    res.json({
+      items,
+      stores: stores.map((s) => ({
+        LOCATIONID: s.locationId,
+        LOCATIONNAME: s.locationName,
+        ORGLOCATIONREF: s.orgLocationRef,
+      })),
+    });
+  } catch (error) {
+    console.error('Admin fetch promo SKU tags error:', error);
+    res.status(500).json({
+      error: `Failed to load Promo SKU Tags settings: ${(error as Error).message}`,
+    });
+  }
+});
+
+/**
+ * POST /api/admin/promo-sku-tags
+ * Adds a new specific Campaign Run mapping under a generic POS Promo ItemNumber.
+ */
+adminRouter.post('/promo-sku-tags', async (req: AuthenticatedRequest, res) => {
+  const validation = validateCampaignTagPayload(req.body);
+  if (!validation.ok) {
+    res.status(400).json({ error: validation.error });
+    return;
+  }
+
+  const { itemNumber, campaignName, dateFrom, dateTo, storeScope, notes } = validation.data;
+
+  try {
+    const pool = await getPool();
+    await ensurePromoSkuTagsTable(pool);
+    const updatedBy = req.user?.username ?? 'admin';
+
+    await pool
+      .request()
+      .input('itemNumber', sql.VarChar(50), itemNumber)
+      .input('campaignName', sql.NVarChar(150), campaignName)
+      .input('dateFrom', sql.Date, dateFrom)
+      .input('dateTo', sql.Date, dateTo)
+      .input('storeScope', sql.NVarChar(1000), storeScope)
+      .input('notes', sql.NVarChar(500), notes)
+      .input('updatedBy', sql.VarChar(100), updatedBy)
+      .query(`
+        INSERT INTO dbo.tbl_promo_sku_tags
+          (ItemNumber, CampaignName, DateFrom, DateTo, StoreScope, Notes, IsActive, UpdatedBy, UpdatedAt)
+        VALUES
+          (@itemNumber, @campaignName, @dateFrom, @dateTo, @storeScope, @notes, 1, @updatedBy, GETDATE());
+      `);
+
+    const items = await fetchPromoCatalogWithCampaignTags(pool);
+    res.status(201).json({
+      message: `Added campaign "${campaignName}" to Promo #${itemNumber}.`,
+      items,
+    });
+  } catch (error) {
+    console.error('Admin add promo SKU campaign tag error:', error);
+    res.status(500).json({
+      error: `Failed to add Promo SKU campaign mapping: ${(error as Error).message}`,
+    });
+  }
+});
+
+/**
+ * PUT /api/admin/promo-sku-tags/:tagId
+ * Updates an existing Campaign Run mapping by TagID.
+ */
+adminRouter.put('/promo-sku-tags/:tagId', async (req: AuthenticatedRequest, res) => {
+  const tagId = Number(req.params.tagId);
+  if (!Number.isInteger(tagId) || tagId <= 0) {
+    res.status(400).json({ error: 'Valid numeric TagID is required.' });
+    return;
+  }
+
+  const validation = validateCampaignTagPayload(req.body);
+  if (!validation.ok) {
+    res.status(400).json({ error: validation.error });
+    return;
+  }
+
+  const { itemNumber, campaignName, dateFrom, dateTo, storeScope, notes } = validation.data;
+
+  try {
+    const pool = await getPool();
+    await ensurePromoSkuTagsTable(pool);
+    const updatedBy = req.user?.username ?? 'admin';
+
+    const updateRes = await pool
+      .request()
+      .input('tagId', sql.Int, tagId)
+      .input('itemNumber', sql.VarChar(50), itemNumber)
+      .input('campaignName', sql.NVarChar(150), campaignName)
+      .input('dateFrom', sql.Date, dateFrom)
+      .input('dateTo', sql.Date, dateTo)
+      .input('storeScope', sql.NVarChar(1000), storeScope)
+      .input('notes', sql.NVarChar(500), notes)
+      .input('updatedBy', sql.VarChar(100), updatedBy)
+      .query(`
+        UPDATE dbo.tbl_promo_sku_tags
+        SET
+          ItemNumber = @itemNumber,
+          CampaignName = @campaignName,
+          DateFrom = @dateFrom,
+          DateTo = @dateTo,
+          StoreScope = @storeScope,
+          Notes = @notes,
+          UpdatedBy = @updatedBy,
+          UpdatedAt = GETDATE()
+        WHERE TagID = @tagId;
+      `);
+
+    if ((updateRes.rowsAffected[0] ?? 0) === 0) {
+      res.status(404).json({ error: 'Campaign tag entry not found.' });
+      return;
+    }
+
+    const items = await fetchPromoCatalogWithCampaignTags(pool);
+    res.json({
+      message: `Updated campaign "${campaignName}" for Promo #${itemNumber}.`,
+      items,
+    });
+  } catch (error) {
+    console.error('Admin update promo SKU campaign tag error:', error);
+    res.status(500).json({
+      error: `Failed to update Promo SKU campaign mapping: ${(error as Error).message}`,
+    });
+  }
+});
+
+/**
+ * DELETE /api/admin/promo-sku-tags/:tagId
+ * Deletes a Campaign Run mapping by TagID.
+ */
+adminRouter.delete('/promo-sku-tags/:tagId', async (req: AuthenticatedRequest, res) => {
+  const tagId = Number(req.params.tagId);
+  if (!Number.isInteger(tagId) || tagId <= 0) {
+    res.status(400).json({ error: 'Valid numeric TagID is required.' });
+    return;
+  }
+
+  try {
+    const pool = await getPool();
+    await ensurePromoSkuTagsTable(pool);
+
+    await pool
+      .request()
+      .input('tagId', sql.Int, tagId)
+      .query(`DELETE FROM dbo.tbl_promo_sku_tags WHERE TagID = @tagId;`);
+
+    const items = await fetchPromoCatalogWithCampaignTags(pool);
+    res.json({
+      message: 'Removed campaign mapping.',
+      items,
+    });
+  } catch (error) {
+    console.error('Admin delete promo SKU campaign tag error:', error);
+    res.status(500).json({
+      error: `Failed to remove Promo SKU campaign mapping: ${(error as Error).message}`,
+    });
   }
 });

@@ -40,7 +40,7 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../auth/AuthContext';
 import {
-  StoreSearchSelect,
+  StoreMultiSelect,
   type StoreSearchOption,
 } from '../../components/common/StoreSearchSelect';
 import {
@@ -48,6 +48,7 @@ import {
   exportPromotionsToPdf,
   formatPromoFilterLabel,
   type ConsolidatedPromoRow,
+  type PromotionCampaignTag,
   type PromotionCatalogItem,
   type PromotionCheckDetailsResponse,
   type PromotionDailyTrendRow,
@@ -67,6 +68,13 @@ type ChartMetricMode = 'amt' | 'qty';
 type ExtendedMetricMode = 'amt' | 'qty' | 'checks';
 type YoYMode = 'general' | 'specific';
 type YoYYearsBack = 2 | 3 | 5;
+type YoYPeriodMode = 'same-dates' | 'custom';
+interface YoYCustomPeriodSlice {
+  year: number;
+  periodLabel: string;
+  dateFrom: string;
+  dateTo: string;
+}
 type HourlyRangeMode = 'active' | 'full24';
 type TrendSortOrder = 'chronological' | 'desc' | 'asc';
 type TableSortDirection = 'asc' | 'desc';
@@ -95,7 +103,8 @@ const PROMOTIONS_SESSION_KEY = 'oracle-session-promotions';
 
 interface PromotionsSavedSession {
   activeTab: PromotionsTab;
-  selectedLocation: string;
+  selectedLocation?: string; // Legacy single-select key (migrated on load)
+  selectedLocations?: string[]; // [] = ALL STORES, non-empty = specific stores
   selectedCatalogPromo?: string; // Legacy single-select key (migrated on load)
   selectedCatalogPromos?: string[]; // [] = ALL PROMOTIONS, non-empty = specific promo itemNumbers
   dateFrom: string;
@@ -256,6 +265,46 @@ function formatMetricValue(value: number, metric: ExtendedMetricMode): string {
   return formatQty(value);
 }
 
+function shiftIsoDateByYearsClient(isoDate: string, deltaYears: number): string {
+  const [yearStr, monthStr, dayStr] = isoDate.split('-');
+  const targetYear = Number(yearStr) + deltaYears;
+  const month = Number(monthStr);
+  const day = Number(dayStr);
+  if (!Number.isFinite(targetYear) || !Number.isFinite(month) || !Number.isFinite(day)) {
+    return isoDate;
+  }
+  const maxDayInMonth = new Date(Date.UTC(targetYear, month, 0)).getUTCDate();
+  const safeDay = Math.min(day, maxDayInMonth);
+  return `${String(targetYear).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(
+    safeDay
+  ).padStart(2, '0')}`;
+}
+
+function buildShiftedPeriodSlices(
+  dateFrom: string,
+  dateTo: string,
+  yearsBack: YoYYearsBack
+): YoYCustomPeriodSlice[] {
+  return Array.from({ length: yearsBack }, (_, idx) => {
+    const delta = -(yearsBack - 1 - idx);
+    const sliceFrom = shiftIsoDateByYearsClient(dateFrom, delta);
+    const sliceTo = shiftIsoDateByYearsClient(dateTo, delta);
+    const endYear = Number(sliceTo.slice(0, 4)) || new Date().getFullYear() + delta;
+    return {
+      year: endYear,
+      periodLabel: String(endYear),
+      dateFrom: sliceFrom,
+      dateTo: sliceTo,
+    };
+  });
+}
+
+function countInclusiveDays(from: string, to: string): number {
+  if (!from || !to || to < from) return 0;
+  const ms = new Date(`${to}T00:00:00Z`).getTime() - new Date(`${from}T00:00:00Z`).getTime();
+  return Math.round(ms / 86_400_000) + 1;
+}
+
 export function PromotionsReport() {
   const { token } = useAuth();
   const savedSession = useMemo(() => loadPromotionsSession(), []);
@@ -268,9 +317,15 @@ export function PromotionsReport() {
   // Store list, Promo catalog (from dts_object WHERE majorgroup = 'Promotion'), and primary filters
   const [stores, setStores] = useState<StoreSearchOption[]>([]);
   const [promoCatalog, setPromoCatalog] = useState<PromotionCatalogItem[]>([]);
-  const [selectedLocation, setSelectedLocation] = useState<string>(
-    () => savedSession.selectedLocation ?? 'ALL'
-  );
+  const [selectedLocations, setSelectedLocations] = useState<string[]>(() => {
+    if (Array.isArray(savedSession.selectedLocations)) {
+      return savedSession.selectedLocations.filter((loc) => loc && loc !== 'ALL');
+    }
+    if (savedSession.selectedLocation && savedSession.selectedLocation !== 'ALL') {
+      return [savedSession.selectedLocation];
+    }
+    return [];
+  });
   const [selectedCatalogPromos, setSelectedCatalogPromos] = useState<string[]>(() => {
     if (Array.isArray(savedSession.selectedCatalogPromos)) {
       return savedSession.selectedCatalogPromos.filter((id) => id && id !== 'ALL');
@@ -358,9 +413,14 @@ export function PromotionsReport() {
     () => savedSession.yoyYearsBack ?? 3
   );
   const [yoyMode, setYoyMode] = useState<YoYMode>(() => savedSession.yoyMode ?? 'general');
-  const [yoyMetric, setYoyMetric] = useState<ExtendedMetricMode>(
-    () => savedSession.yoyMetric ?? 'amt'
+  const [yoyMetric, setYoyMetric] = useState<ExtendedMetricMode>(() =>
+    savedSession.yoyMetric === 'qty' ? 'qty' : 'amt'
   );
+  const [yoyPeriodMode, setYoyPeriodMode] = useState<YoYPeriodMode>('same-dates');
+  const [yoyCustomPeriods, setYoyCustomPeriods] = useState<YoYCustomPeriodSlice[]>([]);
+  const [yoyDetecting, setYoyDetecting] = useState<boolean>(false);
+  const [yoyDetectMessage, setYoyDetectMessage] = useState<string | null>(null);
+  const [activeCampaignTagId, setActiveCampaignTagId] = useState<number | null>(null);
   const yoyAbortRef = useRef<AbortController | null>(null);
 
   const [hourlyData, setHourlyData] = useState<PromotionHourlyResponse | null>(null);
@@ -369,8 +429,8 @@ export function PromotionsReport() {
   const [hourlyRangeMode, setHourlyRangeMode] = useState<HourlyRangeMode>(
     () => savedSession.hourlyRangeMode ?? 'active'
   );
-  const [hourlyMetric, setHourlyMetric] = useState<ExtendedMetricMode>(
-    () => savedSession.hourlyMetric ?? 'amt'
+  const [hourlyMetric, setHourlyMetric] = useState<ExtendedMetricMode>(() =>
+    savedSession.hourlyMetric === 'qty' ? 'qty' : 'amt'
   );
   const [hourlyPromoFilter, setHourlyPromoFilter] = useState<string>('ALL');
   const hourlyAbortRef = useRef<AbortController | null>(null);
@@ -396,7 +456,7 @@ export function PromotionsReport() {
     try {
       const payload: PromotionsSavedSession = {
         activeTab,
-        selectedLocation,
+        selectedLocations,
         selectedCatalogPromos,
         dateFrom,
         dateTo,
@@ -428,7 +488,7 @@ export function PromotionsReport() {
     }
   }, [
     activeTab,
-    selectedLocation,
+    selectedLocations,
     selectedCatalogPromos,
     dateFrom,
     dateTo,
@@ -475,10 +535,12 @@ export function PromotionsReport() {
         setStores(storeList);
         setPromoCatalog(promoList);
 
-        setSelectedLocation((current) => {
-          if (!current || current === 'ALL') return 'ALL';
-          if (storeList.some((s) => s.LOCATIONNAME === current)) return current;
-          return 'ALL';
+        const validSet = new Set(storeList.map((s) => s.LOCATIONNAME));
+        setSelectedLocations((current) => {
+          const validCurrent = current.filter((loc) => validSet.has(loc));
+          if (validCurrent.length > 0) return validCurrent;
+          if (storeList.length === 1 && storeList[0]) return [storeList[0].LOCATIONNAME];
+          return [];
         });
       })
       .catch((err) => {
@@ -492,6 +554,31 @@ export function PromotionsReport() {
     };
   }, [token]);
 
+  // Refresh promotion catalog silently whenever Admin updates Promo SKU Tags
+  useEffect(() => {
+    if (!token) return;
+    const handleTagsUpdated = () => {
+      fetch('/api/reports/promotions/catalog', {
+        headers: { Authorization: `Bearer ${token}` },
+      })
+        .then((res) => (res.ok ? res.json() : Promise.resolve({ promotions: null })))
+        .then((catalogData) => {
+          if (Array.isArray(catalogData.promotions)) {
+            setPromoCatalog(catalogData.promotions as PromotionCatalogItem[]);
+          }
+        })
+        .catch(() => {});
+    };
+    window.addEventListener('promo-sku-tags-updated', handleTagsUpdated);
+    return () => window.removeEventListener('promo-sku-tags-updated', handleTagsUpdated);
+  }, [token]);
+
+  const formatLocationsLabel = (locs: string[]) => {
+    if (locs.length === 0) return 'ALL';
+    if (locs.length === 1) return locs[0]!;
+    return `${locs.length} Stores Selected`;
+  };
+
   // Resolve selected catalog items metadata
   const selectedCatalogPromoItems = useMemo(() => {
     if (selectedCatalogPromos.length === 0) return [];
@@ -500,6 +587,84 @@ export function PromotionsReport() {
       .map((code) => map.get(code))
       .filter((p): p is PromotionCatalogItem => Boolean(p));
   }, [promoCatalog, selectedCatalogPromos]);
+
+  const selectedGenericPromoItems = useMemo(
+    () => selectedCatalogPromoItems.filter((p) => p.isGeneric),
+    [selectedCatalogPromoItems]
+  );
+
+  // Flatten all mapped campaign runs across selected generic SKUs + detect overlap with current filter dates
+  const selectedGenericCampaignRuns = useMemo(() => {
+    const list: Array<{
+      itemNumber: string;
+      itemName: string;
+      campaign: PromotionCampaignTag;
+      overlapsSelectedDates: boolean;
+    }> = [];
+    for (const promo of selectedGenericPromoItems) {
+      for (const camp of promo.campaigns ?? []) {
+        const overlapsSelectedDates = Boolean(
+          camp.dateFrom &&
+            camp.dateTo &&
+            dateFrom &&
+            dateTo &&
+            camp.dateFrom <= dateTo &&
+            camp.dateTo >= dateFrom
+        );
+        list.push({
+          itemNumber: promo.itemNumber,
+          itemName: promo.itemName,
+          campaign: camp,
+          overlapsSelectedDates,
+        });
+      }
+    }
+    return list;
+  }, [selectedGenericPromoItems, dateFrom, dateTo]);
+
+  const overlappingCampaignCount = useMemo(
+    () => selectedGenericCampaignRuns.filter((r) => r.overlapsSelectedDates).length,
+    [selectedGenericCampaignRuns]
+  );
+
+  function handleApplyCampaignPreset(campaign: PromotionCampaignTag) {
+    setActiveCampaignTagId(campaign.tagId);
+    if (campaign.dateFrom && campaign.dateTo) {
+      setDateFrom(campaign.dateFrom);
+      setDateTo(campaign.dateTo);
+    }
+    if (campaign.storeNames && campaign.storeNames.length > 0) {
+      const validSet = new Set(stores.map((s) => s.LOCATIONNAME));
+      const allowedMatches = campaign.storeNames.filter((loc) => validSet.has(loc));
+      setSelectedLocations(allowedMatches);
+    } else {
+      setSelectedLocations([]);
+    }
+
+    // If this same campaign name has multiple year runs on the SKU, pre-populate YoY Custom Periods
+    const matchingPromo = promoCatalog.find((p) => p.itemNumber === campaign.itemNumber);
+    const sameNameRuns = (matchingPromo?.campaigns ?? [])
+      .filter(
+        (c) =>
+          c.campaignName.trim().toLowerCase() === campaign.campaignName.trim().toLowerCase() &&
+          c.dateFrom &&
+          c.dateTo
+      )
+      .sort((a, b) => (a.dateFrom ?? '').localeCompare(b.dateFrom ?? ''));
+    if (sameNameRuns.length >= 2) {
+      setYoyCustomPeriods(
+        sameNameRuns.slice(-5).map((r) => {
+          const endYr = Number((r.dateTo ?? '').slice(0, 4)) || new Date().getFullYear();
+          return {
+            year: endYr,
+            periodLabel: String(endYr),
+            dateFrom: r.dateFrom!,
+            dateTo: r.dateTo!,
+          };
+        })
+      );
+    }
+  }
 
   // Abort pending secondary requests on unmount
   useEffect(() => {
@@ -512,10 +677,12 @@ export function PromotionsReport() {
   // Non-blocking fetcher for Year-by-Year Comparison
   async function fetchYoYComparison(params: {
     locationName: string;
+    locationNames?: string[];
     dateFrom: string;
     dateTo: string;
     itemNumbers: string[];
     yearsBack: YoYYearsBack;
+    customPeriods?: YoYCustomPeriodSlice[];
   }) {
     if (!token) return;
     yoyAbortRef.current?.abort();
@@ -535,10 +702,15 @@ export function PromotionsReport() {
         signal: controller.signal,
         body: JSON.stringify({
           locationName: params.locationName,
+          locationNames: params.locationNames,
           dateFrom: params.dateFrom,
           dateTo: params.dateTo,
           itemNumbers: params.itemNumbers.length > 0 ? params.itemNumbers : undefined,
           yearsBack: params.yearsBack,
+          customPeriods:
+            params.customPeriods && params.customPeriods.length > 0
+              ? params.customPeriods
+              : undefined,
         }),
       });
 
@@ -565,6 +737,7 @@ export function PromotionsReport() {
   // Non-blocking fetcher for Hourly Promo Performance
   async function fetchHourlyProfile(params: {
     locationName: string;
+    locationNames?: string[];
     dateFrom: string;
     dateTo: string;
     itemNumbers: string[];
@@ -588,6 +761,7 @@ export function PromotionsReport() {
         signal: controller.signal,
         body: JSON.stringify({
           locationName: params.locationName,
+          locationNames: params.locationNames,
           dateFrom: params.dateFrom,
           dateTo: params.dateTo,
           itemNumbers: params.itemNumbers.length > 0 ? params.itemNumbers : undefined,
@@ -623,6 +797,7 @@ export function PromotionsReport() {
       (loadedFilters.itemNumber ? [loadedFilters.itemNumber] : []);
     void fetchYoYComparison({
       locationName: loadedFilters.locationName,
+      locationNames: loadedFilters.locationNames,
       dateFrom: loadedFilters.dateFrom,
       dateTo: loadedFilters.dateTo,
       itemNumbers: restoredItems,
@@ -630,6 +805,7 @@ export function PromotionsReport() {
     });
     void fetchHourlyProfile({
       locationName: loadedFilters.locationName,
+      locationNames: loadedFilters.locationNames,
       dateFrom: loadedFilters.dateFrom,
       dateTo: loadedFilters.dateTo,
       itemNumbers: restoredItems,
@@ -639,12 +815,20 @@ export function PromotionsReport() {
 
   function handleChangeYoYYearsBack(nextYears: YoYYearsBack) {
     setYoyYearsBack(nextYears);
+    setYoyDetectMessage(null);
     if (!loadedFilters) return;
+    const nextSlices = buildShiftedPeriodSlices(
+      loadedFilters.dateFrom,
+      loadedFilters.dateTo,
+      nextYears
+    );
+    setYoyCustomPeriods(nextSlices);
     const activeItems =
       loadedFilters.itemNumbers ??
       (loadedFilters.itemNumber ? [loadedFilters.itemNumber] : []);
     void fetchYoYComparison({
       locationName: loadedFilters.locationName,
+      locationNames: loadedFilters.locationNames,
       dateFrom: loadedFilters.dateFrom,
       dateTo: loadedFilters.dateTo,
       itemNumbers: activeItems,
@@ -652,10 +836,150 @@ export function PromotionsReport() {
     });
   }
 
+  function handleChangeYoYPeriodMode(nextPeriodMode: YoYPeriodMode) {
+    setYoyPeriodMode(nextPeriodMode);
+    setYoyDetectMessage(null);
+    if (!loadedFilters) return;
+
+    if (nextPeriodMode === 'custom') {
+      setYoyCustomPeriods((curr) =>
+        curr.length === yoyYearsBack
+          ? curr
+          : buildShiftedPeriodSlices(loadedFilters.dateFrom, loadedFilters.dateTo, yoyYearsBack)
+      );
+    } else {
+      const activeItems =
+        loadedFilters.itemNumbers ??
+        (loadedFilters.itemNumber ? [loadedFilters.itemNumber] : []);
+      void fetchYoYComparison({
+        locationName: loadedFilters.locationName,
+        locationNames: loadedFilters.locationNames,
+        dateFrom: loadedFilters.dateFrom,
+        dateTo: loadedFilters.dateTo,
+        itemNumbers: activeItems,
+        yearsBack: yoyYearsBack,
+      });
+    }
+  }
+
+  function handleUpdateCustomYoYPeriod(
+    idx: number,
+    field: 'dateFrom' | 'dateTo',
+    val: string
+  ) {
+    setYoyDetectMessage(null);
+    setYoyCustomPeriods((prev) =>
+      prev.map((slice, i) => {
+        if (i !== idx) return slice;
+        const updated = { ...slice, [field]: val };
+        if (field === 'dateFrom' && updated.dateTo < val) {
+          updated.dateTo = val;
+        }
+        const endYear = Number(updated.dateTo.slice(0, 4)) || slice.year;
+        return { ...updated, year: endYear, periodLabel: String(endYear) };
+      })
+    );
+  }
+
+  function handleApplyCustomYoYPeriods(periodsToRun?: YoYCustomPeriodSlice[]) {
+    if (!loadedFilters) return;
+    const slices = periodsToRun ?? yoyCustomPeriods;
+    if (slices.length === 0) return;
+    const activeItems =
+      loadedFilters.itemNumbers ??
+      (loadedFilters.itemNumber ? [loadedFilters.itemNumber] : []);
+    void fetchYoYComparison({
+      locationName: loadedFilters.locationName,
+      locationNames: loadedFilters.locationNames,
+      dateFrom: loadedFilters.dateFrom,
+      dateTo: loadedFilters.dateTo,
+      itemNumbers: activeItems,
+      yearsBack: yoyYearsBack,
+      customPeriods: slices,
+    });
+  }
+
+  function handleResetCustomYoYPeriods() {
+    if (!loadedFilters) return;
+    const resetSlices = buildShiftedPeriodSlices(
+      loadedFilters.dateFrom,
+      loadedFilters.dateTo,
+      yoyYearsBack
+    );
+    setYoyCustomPeriods(resetSlices);
+    setYoyDetectMessage(null);
+    handleApplyCustomYoYPeriods(resetSlices);
+  }
+
+  async function handleAutoDetectYoYDates() {
+    if (!token || !loadedFilters) return;
+    setYoyDetecting(true);
+    setYoyDetectMessage(null);
+    setYoyError(null);
+
+    const activeItems =
+      loadedFilters.itemNumbers ??
+      (loadedFilters.itemNumber ? [loadedFilters.itemNumber] : []);
+
+    try {
+      const res = await fetch('/api/reports/promotions/yoy-detect-dates', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          locationName: loadedFilters.locationName,
+          locationNames: loadedFilters.locationNames,
+          dateFrom: loadedFilters.dateFrom,
+          dateTo: loadedFilters.dateTo,
+          itemNumbers: activeItems.length > 0 ? activeItems : undefined,
+          yearsBack: yoyYearsBack,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Failed to auto-detect prior promo dates.');
+      }
+
+      const periods = (data.periods ?? []) as Array<{
+        year: number;
+        periodLabel: string;
+        suggestedFrom: string;
+        suggestedTo: string;
+        activeDays: number;
+        found: boolean;
+      }>;
+
+      if (periods.length > 0) {
+        const nextSlices: YoYCustomPeriodSlice[] = periods.map((p) => ({
+          year: p.year,
+          periodLabel: p.periodLabel,
+          dateFrom: p.suggestedFrom,
+          dateTo: p.suggestedTo,
+        }));
+        setYoyCustomPeriods(nextSlices);
+        const priorFound = periods.slice(0, -1).filter((p) => p.found);
+        setYoyDetectMessage(
+          priorFound.length > 0
+            ? `Auto-detected prior run dates within ±${data.searchBufferDays ?? 45}d: ${priorFound
+                .map((p) => `${p.periodLabel} (${p.suggestedFrom} to ${p.suggestedTo})`)
+                .join(' · ')}.`
+            : `No shifted sales found within ±${data.searchBufferDays ?? 45} days in prior years; kept default shifted windows.`
+        );
+        handleApplyCustomYoYPeriods(nextSlices);
+      }
+    } catch (err) {
+      setYoyError((err as Error).message);
+    } finally {
+      setYoyDetecting(false);
+    }
+  }
+
   // Generate Promotions Summary Report + parallel YoY & Hourly analytical cards
   async function handleGenerateReport() {
-    if (!selectedLocation) {
-      setError('Please select a Store / Location (or ALL STORES).');
+    if (stores.length === 0) {
+      setError('Please wait for stores to load.');
       return;
     }
     if (!dateFrom || !dateTo) {
@@ -673,21 +997,28 @@ export function PromotionsReport() {
     setDrilldownByPromo({});
     setDrilldownError(null);
     setUserClearedPins(false);
+    setYoyPeriodMode('same-dates');
+    setYoyCustomPeriods(buildShiftedPeriodSlices(dateFrom, dateTo, yoyYearsBack));
+    setYoyDetectMessage(null);
     hydratedSecondaryRef.current = true;
 
+    const requestLocationNames = [...selectedLocations];
+    const requestLocationLabel = formatLocationsLabel(requestLocationNames);
     const filterItemNumbers = [...selectedCatalogPromos];
     const filterPromoNames = selectedCatalogPromoItems.map((p) => p.itemName);
 
     // Kick off non-blocking parallel fetches for YoY & Hourly cards right away
     void fetchYoYComparison({
-      locationName: selectedLocation,
+      locationName: requestLocationLabel,
+      locationNames: requestLocationNames,
       dateFrom,
       dateTo,
       itemNumbers: filterItemNumbers,
       yearsBack: yoyYearsBack,
     });
     void fetchHourlyProfile({
-      locationName: selectedLocation,
+      locationName: requestLocationLabel,
+      locationNames: requestLocationNames,
       dateFrom,
       dateTo,
       itemNumbers: filterItemNumbers,
@@ -701,7 +1032,8 @@ export function PromotionsReport() {
           Authorization: `Bearer ${token}`,
         },
         body: JSON.stringify({
-          locationName: selectedLocation,
+          locationName: requestLocationLabel,
+          locationNames: requestLocationNames,
           dateFrom,
           dateTo,
           itemNumbers: filterItemNumbers.length > 0 ? filterItemNumbers : undefined,
@@ -724,7 +1056,8 @@ export function PromotionsReport() {
       setPinnedPromoIds([]);
       setTrendGranularity(loadedTrend.length > 45 ? 'monthly' : 'daily');
       setLoadedFilters({
-        locationName: selectedLocation,
+        locationName: data.filters?.locationName ?? requestLocationLabel,
+        locationNames: requestLocationNames,
         dateFrom,
         dateTo,
         itemNumbers: filterItemNumbers,
@@ -749,10 +1082,10 @@ export function PromotionsReport() {
   }) {
     if (!loadedFilters) return;
 
-    const targetStore =
+    const explicitStore =
       params.locationName && params.locationName !== 'ALL'
         ? params.locationName
-        : selectedStoreFilter || loadedFilters.locationName;
+        : selectedStoreFilter || null;
 
     if (!params.cacheOnly) {
       setDrilldownLoading(true);
@@ -770,7 +1103,8 @@ export function PromotionsReport() {
           Authorization: `Bearer ${token}`,
         },
         body: JSON.stringify({
-          locationName: targetStore,
+          locationName: explicitStore ?? loadedFilters.locationName,
+          locationNames: explicitStore ? undefined : loadedFilters.locationNames,
           itemNumber: params.itemNumber,
           itemName: params.itemName,
           dateFrom: loadedFilters.dateFrom,
@@ -1434,7 +1768,9 @@ export function PromotionsReport() {
   }, [activeDrilldown, drilldownMajorGroup, drilldownRoleFilter]);
 
   const topPromoOverall = consolidatedPromos[0] ?? null;
-  const isAllStoresLoaded = loadedFilters?.locationName === 'ALL';
+  const isAllStoresLoaded =
+    loadedFilters?.locationName === 'ALL' ||
+    (loadedFilters?.locationNames?.length ?? 0) > 1;
 
   return (
     <div className="system-sales-workspace menuitem-workspace">
@@ -1483,23 +1819,21 @@ export function PromotionsReport() {
       {/* Unified Filter Bar */}
       <div className="menuitem-unified-filter-bar mb-3">
         <div className="menuitem-filter-bar-row">
-          {/* 1. Store / Location with ALL STORES option */}
+          {/* 1. Multi-Select Store / Location with ALL STORES option */}
           <div className="menuitem-filter-group menuitem-filter-store">
             <label htmlFor="promotions-store-select" className="menuitem-filter-label">
               Store / Location
             </label>
             <div className="menuitem-input-with-icon">
               <StoreIcon size={15} className="menuitem-input-left-icon" />
-              <StoreSearchSelect
+              <StoreMultiSelect
                 id="promotions-store-select"
                 inputClassName="form-select menuitem-filter-control"
                 stores={stores}
-                value={selectedLocation}
-                onChange={setSelectedLocation}
+                value={selectedLocations}
+                onChange={setSelectedLocations}
                 disabled={loading}
-                includeAllOption
                 allOptionLabel="ALL STORES (Consolidated)"
-                placeholder="Type ALL, store code (e.g. MOA), or select..."
               />
             </div>
           </div>
@@ -1564,13 +1898,85 @@ export function PromotionsReport() {
               type="button"
               className="btn menuitem-generate-btn d-inline-flex align-items-center justify-content-center gap-2"
               onClick={handleGenerateReport}
-              disabled={loading || !selectedLocation || !dateFrom || !dateTo}
+              disabled={loading || stores.length === 0 || !dateFrom || !dateTo}
             >
               <RefreshCw size={15} className={loading ? 'spin' : ''} />
               <span>{loading ? 'Generating...' : 'Generate Promos'}</span>
             </button>
           </div>
         </div>
+
+        {selectedGenericPromoItems.length > 0 && (
+          <div className="promo-shared-sku-banner mt-3 mb-0" role="status">
+            <AlertTriangle size={15} className="flex-shrink-0 mt-1" />
+            <div className="small flex-grow-1 min-w-0">
+              <div>
+                <strong>Shared / Generic Promo SKU Selected:</strong>{' '}
+                {selectedGenericPromoItems.map((p, idx) => (
+                  <span key={p.itemNumber}>
+                    {idx > 0 ? ' · ' : ''}
+                    <code>{p.itemNumber}</code> {p.itemName}
+                  </span>
+                ))}
+                {overlappingCampaignCount >= 2 ? (
+                  <span className="ms-1">
+                    — <strong>{overlappingCampaignCount} different promos</strong> overlap your selected dates (
+                    {formatShortDate(dateFrom)} – {formatShortDate(dateTo)}). Click a specific campaign below to auto-fill its exact dates &amp; stores:
+                  </span>
+                ) : selectedGenericCampaignRuns.length > 0 ? (
+                  <span className="ms-1">
+                    — Click a mapped campaign below to auto-fill its exact dates &amp; participating stores, then click <strong>Generate Promos</strong>:
+                  </span>
+                ) : (
+                  <span className="ms-1">
+                    — Filter by specific Store / Location and exact campaign dates to isolate the target promo.
+                  </span>
+                )}
+              </div>
+
+              {selectedGenericCampaignRuns.length > 0 && (
+                <div className="d-flex flex-wrap gap-2 mt-2">
+                  {selectedGenericCampaignRuns.map(({ campaign, overlapsSelectedDates }) => {
+                    const isApplied = activeCampaignTagId === campaign.tagId;
+                    const dateSummary =
+                      campaign.dateFrom && campaign.dateTo
+                        ? `${formatShortDate(campaign.dateFrom)} – ${formatShortDate(campaign.dateTo)}`
+                        : 'Set dates manually';
+                    const storeSummary =
+                      campaign.storeNames.length > 0
+                        ? campaign.storeNames.length <= 2
+                          ? campaign.storeNames.map(getShortStoreLabel).join(', ')
+                          : `${campaign.storeNames.length} stores`
+                        : 'All Stores';
+                    return (
+                      <button
+                        key={campaign.tagId}
+                        type="button"
+                        className={`promo-campaign-chip-btn ${isApplied ? 'is-applied' : ''} ${
+                          overlapsSelectedDates ? 'is-overlap' : ''
+                        }`}
+                        onClick={() => handleApplyCampaignPreset(campaign)}
+                        title={
+                          campaign.notes
+                            ? `${campaign.campaignName} (${dateSummary} · ${storeSummary}) — ${campaign.notes}`
+                            : `Click to apply ${campaign.campaignName} dates & stores`
+                        }
+                      >
+                        <span className="fw-semibold">{campaign.campaignName}</span>
+                        <span className="promo-campaign-chip-meta">
+                          {dateSummary} · {storeSummary}
+                        </span>
+                        {overlapsSelectedDates && (
+                          <span className="promo-campaign-chip-match">In Dates</span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
 
         {error && (
           <div className="alert alert-danger py-2 small mt-3 mb-0 rounded-3" role="alert">
@@ -3097,16 +3503,27 @@ export function PromotionsReport() {
                   onChangeMode={setYoyMode}
                   metric={yoyMetric}
                   onChangeMetric={setYoyMetric}
+                  periodMode={yoyPeriodMode}
+                  onChangePeriodMode={handleChangeYoYPeriodMode}
+                  customPeriods={yoyCustomPeriods}
+                  onUpdateCustomPeriod={handleUpdateCustomYoYPeriod}
+                  onApplyCustomPeriods={() => handleApplyCustomYoYPeriods()}
+                  onResetCustomPeriods={handleResetCustomYoYPeriods}
+                  onAutoDetectDates={() => void handleAutoDetectYoYDates()}
+                  detecting={yoyDetecting}
+                  detectMessage={yoyDetectMessage}
                   onRetry={() => {
                     const activeItems =
                       loadedFilters.itemNumbers ??
                       (loadedFilters.itemNumber ? [loadedFilters.itemNumber] : []);
                     void fetchYoYComparison({
                       locationName: loadedFilters.locationName,
+                      locationNames: loadedFilters.locationNames,
                       dateFrom: loadedFilters.dateFrom,
                       dateTo: loadedFilters.dateTo,
                       itemNumbers: activeItems,
                       yearsBack: yoyYearsBack,
+                      customPeriods: yoyPeriodMode === 'custom' ? yoyCustomPeriods : undefined,
                     });
                   }}
                 />
@@ -3128,6 +3545,7 @@ export function PromotionsReport() {
                       (loadedFilters.itemNumber ? [loadedFilters.itemNumber] : []);
                     void fetchHourlyProfile({
                       locationName: loadedFilters.locationName,
+                      locationNames: loadedFilters.locationNames,
                       dateFrom: loadedFilters.dateFrom,
                       dateTo: loadedFilters.dateTo,
                       itemNumbers: activeItems,
@@ -3932,7 +4350,14 @@ function PromotionCatalogMultiSelect({
       (o) =>
         o.itemNumber.toLowerCase().includes(trimmedQuery) ||
         o.itemName.toLowerCase().includes(trimmedQuery) ||
-        o.familyGroup.toLowerCase().includes(trimmedQuery)
+        o.familyGroup.toLowerCase().includes(trimmedQuery) ||
+        (o.campaignAliases ?? '').toLowerCase().includes(trimmedQuery) ||
+        (o.campaigns ?? []).some(
+          (c) =>
+            c.campaignName.toLowerCase().includes(trimmedQuery) ||
+            c.storeScope.toLowerCase().includes(trimmedQuery) ||
+            c.notes.toLowerCase().includes(trimmedQuery)
+        )
     );
   }, [catalog, trimmedQuery]);
 
@@ -4057,7 +4482,7 @@ function PromotionCatalogMultiSelect({
               ref={searchInputRef}
               type="text"
               className="form-control form-control-sm promo-multiselect-search-input"
-              placeholder="Search promo name or item #..."
+              placeholder="Search promo name, item #, or campaign alias..."
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               aria-label="Search promotions"
@@ -4164,7 +4589,45 @@ function PromotionCatalogMultiSelect({
                       {isSelected && <Check size={11} strokeWidth={3} />}
                     </span>
                     <span className="store-search-option-code">{opt.itemNumber}</span>
-                    <span className="store-search-option-label">{opt.itemName}</span>
+                    <div className="promo-multiselect-option-body">
+                      <div className="d-flex align-items-center gap-1 flex-wrap">
+                        <span className="store-search-option-label">{opt.itemName}</span>
+                        {opt.isGeneric && (
+                          <span
+                            className="promo-shared-sku-badge"
+                            title={
+                              opt.campaignAliases
+                                ? `Shared / Generic SKU — Used in: ${opt.campaignAliases}`
+                                : 'Shared / Generic Promo SKU reused across multiple campaigns'
+                            }
+                          >
+                            Shared SKU
+                            {(opt.campaigns?.length ?? 0) > 0
+                              ? ` · ${opt.campaigns!.length}`
+                              : ''}
+                          </span>
+                        )}
+                      </div>
+                      {(opt.campaigns?.length ?? 0) > 0 ? (
+                        <span className="promo-multiselect-option-aliases">
+                          {opt.campaigns!
+                            .slice(0, 3)
+                            .map((c) =>
+                              c.dateFrom && c.dateTo
+                                ? `${c.campaignName} (${formatShortDate(c.dateFrom)}–${formatShortDate(c.dateTo)})`
+                                : c.campaignName
+                            )
+                            .join(' · ')}
+                          {opt.campaigns!.length > 3
+                            ? ` +${opt.campaigns!.length - 3} more`
+                            : ''}
+                        </span>
+                      ) : opt.campaignAliases ? (
+                        <span className="promo-multiselect-option-aliases">
+                          Used in: {opt.campaignAliases}
+                        </span>
+                      ) : null}
+                    </div>
                   </li>
                 );
               })
@@ -4190,6 +4653,15 @@ function PromoYoYComparisonCard({
   onChangeMode,
   metric,
   onChangeMetric,
+  periodMode,
+  onChangePeriodMode,
+  customPeriods,
+  onUpdateCustomPeriod,
+  onApplyCustomPeriods,
+  onResetCustomPeriods,
+  onAutoDetectDates,
+  detecting,
+  detectMessage,
   onRetry,
 }: {
   data: PromotionYoYResponse | null;
@@ -4202,6 +4674,15 @@ function PromoYoYComparisonCard({
   onChangeMode: (mode: YoYMode) => void;
   metric: ExtendedMetricMode;
   onChangeMetric: (metric: ExtendedMetricMode) => void;
+  periodMode: YoYPeriodMode;
+  onChangePeriodMode: (mode: YoYPeriodMode) => void;
+  customPeriods: YoYCustomPeriodSlice[];
+  onUpdateCustomPeriod: (idx: number, field: 'dateFrom' | 'dateTo', val: string) => void;
+  onApplyCustomPeriods: () => void;
+  onResetCustomPeriods: () => void;
+  onAutoDetectDates: () => void;
+  detecting: boolean;
+  detectMessage: string | null;
   onRetry: () => void;
 }) {
   const [hoveredYearIdx, setHoveredYearIdx] = useState<number | null>(null);
@@ -4298,7 +4779,11 @@ function PromoYoYComparisonCard({
             <h3 className="h6 fw-bold mb-0 bom-main-heading">
               Year-by-Year Promotion Comparison
             </h3>
-            <span className="menuitem-meta-pill">Same-Period: {samePeriodText}</span>
+            <span className="menuitem-meta-pill">
+              {periodMode === 'custom'
+                ? 'Custom Periods (Campaign Compare)'
+                : `Same-Period: ${samePeriodText}`}
+            </span>
             <span className="menuitem-meta-pill">
               Scope: <strong>{formatPromoFilterLabel(loadedFilters)}</strong>
             </span>
@@ -4306,6 +4791,31 @@ function PromoYoYComparisonCard({
         </div>
 
         <div className="d-flex flex-wrap align-items-center gap-2">
+          {/* Dual Mode Toggle: Same Dates vs Custom Periods */}
+          <div className="btn-group btn-group-sm" role="group" aria-label="YoY Date Alignment Mode">
+            <button
+              type="button"
+              className={`btn ${
+                periodMode === 'same-dates' ? 'menuitem-seg-btn-active' : 'menuitem-seg-btn'
+              }`}
+              onClick={() => onChangePeriodMode('same-dates')}
+              disabled={loading || detecting}
+            >
+              Same Dates
+            </button>
+            <button
+              type="button"
+              className={`btn ${
+                periodMode === 'custom' ? 'menuitem-seg-btn-active' : 'menuitem-seg-btn'
+              }`}
+              onClick={() => onChangePeriodMode('custom')}
+              disabled={loading || detecting}
+              title="Compare shifted launch dates per year (e.g. Mar 14-15 in 2025 vs Mar 20-21 in 2026)"
+            >
+              Custom Periods
+            </button>
+          </div>
+
           {/* General vs Specific Toggle */}
           <div className="btn-group btn-group-sm" role="group" aria-label="YoY Comparison Mode">
             <button
@@ -4345,7 +4855,7 @@ function PromoYoYComparisonCard({
             ))}
           </div>
 
-          {/* Metric Selector: AMT / Qty / Checks */}
+          {/* Metric Selector: AMT / Qty */}
           <div className="btn-group btn-group-sm" role="group" aria-label="YoY Metric">
             <button
               type="button"
@@ -4365,18 +4875,101 @@ function PromoYoYComparisonCard({
             >
               Qty
             </button>
-            <button
-              type="button"
-              className={`btn ${
-                metric === 'checks' ? 'menuitem-seg-btn-active' : 'menuitem-seg-btn'
-              }`}
-              onClick={() => onChangeMetric('checks')}
-            >
-              Checks
-            </button>
           </div>
         </div>
       </div>
+
+      {periodMode === 'custom' && (
+        <div className="promo-yoy-custom-bar mb-3">
+          <div className="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-2">
+            <div className="small text-secondary">
+              Set each year&apos;s actual promo launch window (e.g., <strong>2025: Mar 14–15</strong> vs{' '}
+              <strong>2026: Mar 20–21</strong>) or auto-detect prior runs within ±45 days.
+            </div>
+            <div className="d-flex flex-wrap align-items-center gap-2">
+              <button
+                type="button"
+                className="btn btn-sm btn-outline-primary d-inline-flex align-items-center gap-1"
+                onClick={onAutoDetectDates}
+                disabled={loading || detecting}
+                title="Automatically detect active promo sale dates in prior years (±45 days around selected period)"
+              >
+                <Sparkles size={13} className={detecting ? 'spin' : ''} />
+                <span>{detecting ? 'Detecting...' : 'Auto-Detect Dates (±45d)'}</span>
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm btn-outline-secondary"
+                onClick={onResetCustomPeriods}
+                disabled={loading || detecting}
+              >
+                Reset
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm menuitem-generate-btn d-inline-flex align-items-center gap-1"
+                onClick={onApplyCustomPeriods}
+                disabled={loading || detecting || customPeriods.length === 0}
+              >
+                <RefreshCw size={13} className={loading ? 'spin' : ''} />
+                <span>Compare Periods</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="promo-yoy-custom-grid">
+            {customPeriods.map((slice, idx) => {
+              const spanDays = countInclusiveDays(slice.dateFrom, slice.dateTo);
+              const isLatestSlice = idx === customPeriods.length - 1;
+              return (
+                <div
+                  key={`${slice.year}-${idx}`}
+                  className={`promo-yoy-custom-slice ${isLatestSlice ? 'is-latest' : ''}`}
+                >
+                  <div className="d-flex align-items-center justify-content-between gap-2 mb-1">
+                    <span className="fw-bold small bom-charcoal-text">
+                      {slice.periodLabel}
+                      {isLatestSlice && (
+                        <span className="promo-compare-leader-badge ms-1">CURRENT</span>
+                      )}
+                    </span>
+                    <span className="menuitem-meta-pill">
+                      {spanDays}d
+                    </span>
+                  </div>
+                  <div className="d-flex align-items-center gap-1">
+                    <input
+                      type="date"
+                      className="form-control form-control-sm"
+                      value={slice.dateFrom}
+                      onChange={(e) => onUpdateCustomPeriod(idx, 'dateFrom', e.target.value)}
+                      disabled={loading || detecting}
+                      aria-label={`${slice.periodLabel} Date From`}
+                    />
+                    <span className="small text-secondary">–</span>
+                    <input
+                      type="date"
+                      className="form-control form-control-sm"
+                      value={slice.dateTo}
+                      min={slice.dateFrom}
+                      onChange={(e) => onUpdateCustomPeriod(idx, 'dateTo', e.target.value)}
+                      disabled={loading || detecting}
+                      aria-label={`${slice.periodLabel} Date To`}
+                    />
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          {detectMessage && (
+            <div className="small text-primary mt-2 d-flex align-items-center gap-1">
+              <Sparkles size={13} className="flex-shrink-0" />
+              <span>{detectMessage}</span>
+            </div>
+          )}
+        </div>
+      )}
 
       {data?.overlapWarning && (
         <div className="alert alert-warning py-2 px-3 small mb-3 d-flex align-items-center gap-2 rounded-3">
@@ -4611,10 +5204,12 @@ function PromoYoYComparisonCard({
                       <tr>
                         <th>YEAR</th>
                         <th>WINDOW</th>
+                        <th className="text-center">DAYS</th>
                         <th className="text-center">STORES</th>
                         <th className="text-end">CHECKS</th>
                         <th className="text-end">QTY</th>
                         <th className="text-end">AMOUNT (₱)</th>
+                        <th className="text-end">AVG / DAY</th>
                         <th className="text-end">YoY Δ%</th>
                       </tr>
                     </thead>
@@ -4628,6 +5223,14 @@ function PromoYoYComparisonCard({
                             ? ((val - prevVal) / Math.abs(prevVal)) * 100
                             : null;
                         const isLatest = idx === years.length - 1;
+                        const sliceDays =
+                          yr.dayCount ?? Math.max(countInclusiveDays(yr.dateFrom, yr.dateTo), 1);
+                        const avgPerDay =
+                          metric === 'amt'
+                            ? yr.avgDailyAmt ?? yr.amt / sliceDays
+                            : metric === 'checks'
+                            ? yr.checkCount / sliceDays
+                            : yr.avgDailyQty ?? yr.qty / sliceDays;
                         return (
                           <tr key={yr.year} className={isLatest ? 'promo-yoy-latest-row' : ''}>
                             <td className="fw-bold bom-charcoal-text text-nowrap">
@@ -4640,12 +5243,18 @@ function PromoYoYComparisonCard({
                               {yr.dateFrom} → {yr.dateTo}
                             </td>
                             <td className="text-center">
+                              <span className="menuitem-meta-pill">{sliceDays}d</span>
+                            </td>
+                            <td className="text-center">
                               <span className="menuitem-meta-pill">{yr.activeStoreCount}</span>
                             </td>
                             <td className="num-cell">{yr.checkCount.toLocaleString('en-PH')}</td>
                             <td className="num-cell fw-semibold">{formatQty(yr.qty)}</td>
                             <td className="num-cell fw-bold bom-charcoal-text">
                               ₱{formatMoney(yr.amt)}
+                            </td>
+                            <td className="num-cell menuitem-secondary-cell text-nowrap">
+                              {formatMetricValue(avgPerDay, metric)}/d
                             </td>
                             <td className="num-cell">
                               {pctChange !== null ? (
@@ -5120,15 +5729,6 @@ function PromoHourlyCard({
               onClick={() => onChangeMetric('qty')}
             >
               Qty
-            </button>
-            <button
-              type="button"
-              className={`btn ${
-                metric === 'checks' ? 'menuitem-seg-btn-active' : 'menuitem-seg-btn'
-              }`}
-              onClick={() => onChangeMetric('checks')}
-            >
-              Checks
             </button>
           </div>
         </div>

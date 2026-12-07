@@ -72,15 +72,31 @@ export interface PromotionCheckDetailsResponse {
   pairedItems: PromotionPairedItem[];
 }
 
+export interface PromotionCampaignTag {
+  tagId: number;
+  itemNumber: string;
+  campaignName: string;
+  dateFrom: string | null;
+  dateTo: string | null;
+  storeScope: string;
+  storeNames: string[];
+  notes: string;
+}
+
 export interface PromotionCatalogItem {
   itemNumber: string;
   itemName: string;
   majorGroup: string;
   familyGroup: string;
+  isGeneric?: boolean;
+  campaignAliases?: string;
+  notes?: string;
+  campaigns?: PromotionCampaignTag[];
 }
 
 export interface PromotionFilterMeta {
   locationName: string;
+  locationNames?: string[];
   dateFrom: string;
   dateTo: string;
   itemNumbers?: string[];
@@ -94,8 +110,12 @@ export interface PromotionYoYYearSummary {
   periodLabel: string;
   dateFrom: string;
   dateTo: string;
+  dayCount?: number;
+  activeDayCount?: number;
   qty: number;
   amt: number;
+  avgDailyAmt?: number;
+  avgDailyQty?: number;
   netSales: number;
   checkCount: number;
   activeStoreCount: number;
@@ -128,10 +148,12 @@ export interface PromotionYoYPromoRow {
 export interface PromotionYoYResponse {
   filters: {
     locationName: string;
+    locationNames?: string[];
     dateFrom: string;
     dateTo: string;
     itemNumbers: string[];
-    yearsBack: 2 | 3 | 5;
+    yearsBack: 2 | 3 | 5 | number;
+    periodMode?: 'same-dates' | 'custom';
   };
   years: PromotionYoYYearSummary[];
   byPromo: PromotionYoYPromoRow[];

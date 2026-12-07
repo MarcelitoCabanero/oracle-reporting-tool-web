@@ -1,7 +1,13 @@
 import { Router } from 'express';
 import { getPool, sql } from '../../database/db.js';
 import { requireAuth, type AuthenticatedRequest } from '../auth/auth.middleware.js';
-import { allowedStoresSql, enforceStoreScope, isAllToken, listScopedStoresHandler } from '../auth/storeScope.js';
+import {
+  applyLocationFilterSql,
+  enforceStoreScope,
+  listScopedStoresHandler,
+  resolveLocationSelection,
+} from '../auth/storeScope.js';
+import { fetchPromoSkuTagsByItem } from './promoSkuTags.js';
 
 export const promotionsRouter = Router();
 
@@ -78,6 +84,12 @@ function shiftIsoDateByYears(isoDate: string, deltaYears: number): string {
   const maxDayInMonth = new Date(Date.UTC(targetYear, month, 0)).getUTCDate();
   const safeDay = Math.min(day, maxDayInMonth);
   return `${String(targetYear).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(safeDay).padStart(2, '0')}`;
+}
+
+function shiftIsoDateByDays(isoDate: string, deltaDays: number): string {
+  const d = new Date(`${isoDate}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + deltaDays);
+  return d.toISOString().slice(0, 10);
 }
 
 function daysBetweenIso(from: string, to: string): number {
@@ -245,24 +257,35 @@ promotionsRouter.get('/catalog', async (_req, res) => {
       ? `[${objMeta.familyCol}] AS familyGroup`
       : `'Promotion' AS familyGroup`;
 
-    const result = await pool.request().query(`
-      SELECT DISTINCT
-        CAST([${objMeta.itemNumCol}] AS VARCHAR(50)) AS itemNumber,
-        [${objMeta.itemNameCol}] AS itemName,
-        [${objMeta.majorCol}] AS majorGroup,
-        ${familySelect}
-      FROM dbo.dts_object
-      WHERE [${objMeta.majorCol}] = 'Promotion'
-      ORDER BY [${objMeta.itemNameCol}] ASC
-    `);
+    const [result, tagsByItem] = await Promise.all([
+      pool.request().query(`
+        SELECT DISTINCT
+          CAST([${objMeta.itemNumCol}] AS VARCHAR(50)) AS itemNumber,
+          [${objMeta.itemNameCol}] AS itemName,
+          [${objMeta.majorCol}] AS majorGroup,
+          ${familySelect}
+        FROM dbo.dts_object
+        WHERE [${objMeta.majorCol}] = 'Promotion'
+        ORDER BY [${objMeta.itemNameCol}] ASC
+      `),
+      fetchPromoSkuTagsByItem(pool),
+    ]);
 
     const catalog = result.recordset
-      .map((r) => ({
-        itemNumber: String(r.itemNumber ?? '').trim(),
-        itemName: String(r.itemName ?? '').trim(),
-        majorGroup: String(r.majorGroup ?? 'Promotion').trim(),
-        familyGroup: String(r.familyGroup ?? 'Promotion').trim(),
-      }))
+      .map((r) => {
+        const itemNumber = String(r.itemNumber ?? '').trim();
+        const campaigns = tagsByItem.get(itemNumber) ?? [];
+        const uniqueNames = Array.from(new Set(campaigns.map((c) => c.campaignName)));
+        return {
+          itemNumber,
+          itemName: String(r.itemName ?? '').trim(),
+          majorGroup: String(r.majorGroup ?? 'Promotion').trim(),
+          familyGroup: String(r.familyGroup ?? 'Promotion').trim(),
+          isGeneric: campaigns.length > 0,
+          campaignAliases: uniqueNames.join(', '),
+          campaigns,
+        };
+      })
       .filter((item) => item.itemNumber || item.itemName);
 
     res.json({ promotions: catalog });
@@ -281,9 +304,10 @@ promotionsRouter.get('/catalog', async (_req, res) => {
  * and business date range.
  */
 promotionsRouter.post('/summary', async (req: AuthenticatedRequest, res) => {
-  const { locationName, dateFrom, dateTo, promoName } = req.body ?? {};
+  const { dateFrom, dateTo, promoName } = req.body ?? {};
+  const locationSelection = resolveLocationSelection(req.body);
 
-  if (!locationName || typeof locationName !== 'string' || !locationName.trim()) {
+  if (!locationSelection) {
     res.status(400).json({ error: 'Store / Location selection is required.' });
     return;
   }
@@ -298,8 +322,6 @@ promotionsRouter.post('/summary', async (req: AuthenticatedRequest, res) => {
     return;
   }
 
-  const trimmedLocation = locationName.trim();
-  const isAllStores = isAllToken(trimmedLocation);
   const itemNumbers = parsePromoItemNumbers(req.body);
   const trimmedPromoName =
     itemNumbers.length === 0 && typeof promoName === 'string' && promoName.trim()
@@ -330,25 +352,28 @@ promotionsRouter.post('/summary', async (req: AuthenticatedRequest, res) => {
       ? `SUM(ISNULL(d.netsales, d.linetotal))`
       : `SUM(d.linetotal)`;
 
-    let summaryLocationWhere = isAllStores ? '' : 'AND d.locationname = @locationName';
-    let trendLocationWhere = isAllStores ? '' : 'AND d.locationname = @locationName';
-
     const summaryReq = pool
       .request()
-      .input('locationName', sql.VarChar(100), trimmedLocation)
       .input('dateFrom', sql.Date, dateFrom)
       .input('dateTo', sql.Date, dateTo);
 
     const trendReq = pool
       .request()
-      .input('locationName', sql.VarChar(100), trimmedLocation)
       .input('dateFrom', sql.Date, dateFrom)
       .input('dateTo', sql.Date, dateTo);
 
-    if (isAllStores) {
-      summaryLocationWhere = allowedStoresSql(summaryReq, req.allowedStoreNames, 'd.locationname');
-      trendLocationWhere = allowedStoresSql(trendReq, req.allowedStoreNames, 'd.locationname');
-    }
+    const summaryLocationWhere = applyLocationFilterSql(
+      summaryReq,
+      locationSelection,
+      req.allowedStoreNames,
+      'd.locationname'
+    );
+    const trendLocationWhere = applyLocationFilterSql(
+      trendReq,
+      locationSelection,
+      req.allowedStoreNames,
+      'd.locationname'
+    );
 
     const summaryPromoWhere = applyPromoFilterSql(summaryReq, itemNumbers, trimmedPromoName, 'd');
     const trendPromoWhere = applyPromoFilterSql(trendReq, itemNumbers, trimmedPromoName, 'd');
@@ -437,7 +462,8 @@ promotionsRouter.post('/summary', async (req: AuthenticatedRequest, res) => {
 
     res.json({
       filters: {
-        locationName: isAllStores ? 'ALL' : trimmedLocation,
+        locationName: locationSelection.locationLabel,
+        locationNames: locationSelection.selectedLocations,
         dateFrom,
         dateTo,
         itemNumbers,
@@ -470,9 +496,10 @@ promotionsRouter.post('/summary', async (req: AuthenticatedRequest, res) => {
  * to avoid full scans against ~200M-row dbo.dts_details.
  */
 promotionsRouter.post('/yoy-comparison', async (req: AuthenticatedRequest, res) => {
-  const { locationName, dateFrom, dateTo, yearsBack } = req.body ?? {};
+  const { dateFrom, dateTo, yearsBack, customPeriods } = req.body ?? {};
+  const locationSelection = resolveLocationSelection(req.body);
 
-  if (!locationName || typeof locationName !== 'string' || !locationName.trim()) {
+  if (!locationSelection) {
     res.status(400).json({ error: 'Store / Location selection is required.' });
     return;
   }
@@ -491,14 +518,80 @@ promotionsRouter.post('/yoy-comparison', async (req: AuthenticatedRequest, res) 
 
   const parsedYears = Number(yearsBack);
   const clampedYears = parsedYears === 2 || parsedYears === 5 ? parsedYears : 3;
-  const trimmedLocation = locationName.trim();
-  const isAllStores = isAllToken(trimmedLocation);
   const itemNumbers = parsePromoItemNumbers(req.body);
-  const spanDays = daysBetweenIso(fromStr, toStr) + 1;
-  const overlapWarning =
-    spanDays > 366
-      ? `Selected range spans ${spanDays} days (> 1 year); shifted year-over-year windows overlap.`
-      : null;
+
+  // Build comparison slices: either custom per-year periods or auto-shifted same calendar dates
+  type YoYSliceDef = { year: number; periodLabel: string; dateFrom: string; dateTo: string; dayCount: number };
+  let slices: YoYSliceDef[] = [];
+  let periodMode: 'same-dates' | 'custom' = 'same-dates';
+  let overlapWarning: string | null = null;
+
+  if (Array.isArray(customPeriods) && customPeriods.length > 0) {
+    if (customPeriods.length > 5) {
+      res.status(400).json({ error: 'At most 5 custom comparison periods are allowed.' });
+      return;
+    }
+    const usedYears = new Set<number>();
+    for (let idx = 0; idx < customPeriods.length; idx++) {
+      const entry = customPeriods[idx] as Record<string, unknown> | null;
+      const pFrom = String(entry?.dateFrom ?? '').trim();
+      const pTo = String(entry?.dateTo ?? '').trim();
+      if (!ISO_DATE_RE.test(pFrom) || !ISO_DATE_RE.test(pTo)) {
+        res.status(400).json({ error: `Custom period #${idx + 1} requires valid YYYY-MM-DD dates.` });
+        return;
+      }
+      if (pTo < pFrom) {
+        res.status(400).json({ error: `Custom period #${idx + 1}: Date To cannot be earlier than Date From.` });
+        return;
+      }
+      const rawYear = Number(entry?.year ?? pTo.slice(0, 4));
+      let uniqueYear = Number.isInteger(rawYear) && rawYear > 1900 ? rawYear : Number(pTo.slice(0, 4));
+      while (usedYears.has(uniqueYear)) {
+        uniqueYear += 10000;
+      }
+      usedYears.add(uniqueYear);
+      const customLabel =
+        typeof entry?.periodLabel === 'string' && entry.periodLabel.trim()
+          ? entry.periodLabel.trim().slice(0, 30)
+          : String(pTo.slice(0, 4));
+      slices.push({
+        year: uniqueYear,
+        periodLabel: customLabel,
+        dateFrom: pFrom,
+        dateTo: pTo,
+        dayCount: daysBetweenIso(pFrom, pTo) + 1,
+      });
+    }
+    // Sort chronologically (oldest -> latest)
+    slices.sort((a, b) => a.dateFrom.localeCompare(b.dateFrom) || a.dateTo.localeCompare(b.dateTo));
+    periodMode = 'custom';
+
+    // Check if adjacent custom windows overlap
+    for (let i = 1; i < slices.length; i++) {
+      if (slices[i]!.dateFrom <= slices[i - 1]!.dateTo) {
+        overlapWarning = 'Two or more custom comparison periods overlap.';
+        break;
+      }
+    }
+  } else {
+    const spanDays = daysBetweenIso(fromStr, toStr) + 1;
+    if (spanDays > 366) {
+      overlapWarning = `Selected range spans ${spanDays} days (> 1 year); shifted year-over-year windows overlap.`;
+    }
+    slices = Array.from({ length: clampedYears }, (_, idx) => {
+      const delta = -(clampedYears - 1 - idx);
+      const sliceFrom = shiftIsoDateByYears(fromStr, delta);
+      const sliceTo = shiftIsoDateByYears(toStr, delta);
+      const endYear = Number(sliceTo.slice(0, 4));
+      return {
+        year: endYear,
+        periodLabel: String(endYear),
+        dateFrom: sliceFrom,
+        dateTo: sliceTo,
+        dayCount: daysBetweenIso(sliceFrom, sliceTo) + 1,
+      };
+    });
+  }
 
   try {
     const pool = await getPool();
@@ -520,40 +613,30 @@ promotionsRouter.post('/yoy-comparison', async (req: AuthenticatedRequest, res) 
       ? `SUM(ISNULL(d.netsales, d.linetotal))`
       : `SUM(d.linetotal)`;
 
-    // Build chronological year slices (oldest -> latest)
-    const slices = Array.from({ length: clampedYears }, (_, idx) => {
-      const delta = -(clampedYears - 1 - idx);
-      const sliceFrom = shiftIsoDateByYears(fromStr, delta);
-      const sliceTo = shiftIsoDateByYears(toStr, delta);
-      const endYear = Number(sliceTo.slice(0, 4));
-      return {
-        year: endYear,
-        periodLabel: String(endYear),
-        dateFrom: sliceFrom,
-        dateTo: sliceTo,
-      };
-    });
-
     const sliceResults = await Promise.all(
       slices.map(async (slice) => {
         const generalReq = pool
           .request()
-          .input('locationName', sql.VarChar(100), trimmedLocation)
           .input('dateFrom', sql.Date, slice.dateFrom)
           .input('dateTo', sql.Date, slice.dateTo);
 
         const promoReq = pool
           .request()
-          .input('locationName', sql.VarChar(100), trimmedLocation)
           .input('dateFrom', sql.Date, slice.dateFrom)
           .input('dateTo', sql.Date, slice.dateTo);
 
-        let generalLocWhere = isAllStores ? '' : 'AND d.locationname = @locationName';
-        let promoLocWhere = isAllStores ? '' : 'AND d.locationname = @locationName';
-        if (isAllStores) {
-          generalLocWhere = allowedStoresSql(generalReq, req.allowedStoreNames, 'd.locationname');
-          promoLocWhere = allowedStoresSql(promoReq, req.allowedStoreNames, 'd.locationname');
-        }
+        const generalLocWhere = applyLocationFilterSql(
+          generalReq,
+          locationSelection,
+          req.allowedStoreNames,
+          'd.locationname'
+        );
+        const promoLocWhere = applyLocationFilterSql(
+          promoReq,
+          locationSelection,
+          req.allowedStoreNames,
+          'd.locationname'
+        );
 
         const generalPromoWhere = applyPromoFilterSql(generalReq, itemNumbers, '', 'd');
         const promoFilterWhere = applyPromoFilterSql(promoReq, itemNumbers, '', 'd');
@@ -566,7 +649,8 @@ promotionsRouter.post('/yoy-comparison', async (req: AuthenticatedRequest, res) 
               ISNULL(${netSalesExpr}, 0) AS netSales,
               ${checkCountExpr} AS checkCount,
               COUNT(DISTINCT d.locationname) AS activeStoreCount,
-              COUNT(DISTINCT CAST(d.Itemnumber AS VARCHAR(50))) AS uniquePromoCount
+              COUNT(DISTINCT CAST(d.Itemnumber AS VARCHAR(50))) AS uniquePromoCount,
+              COUNT(DISTINCT d.businessdate) AS activeDayCount
             FROM dbo.dts_details d
             ${joinClause}
             WHERE ${majorExpr} = 'Promotion'
@@ -596,14 +680,22 @@ promotionsRouter.post('/yoy-comparison', async (req: AuthenticatedRequest, res) 
         ]);
 
         const g = generalRes.recordset[0] ?? {};
+        const qty = Number(g.qty ?? 0);
+        const amt = Number(g.amt ?? 0);
+        const activeDayCount = Number(g.activeDayCount ?? 0);
+        const divisorDays = Math.max(slice.dayCount, 1);
         return {
           summary: {
             year: slice.year,
             periodLabel: slice.periodLabel,
             dateFrom: slice.dateFrom,
             dateTo: slice.dateTo,
-            qty: Number(g.qty ?? 0),
-            amt: Number(g.amt ?? 0),
+            dayCount: slice.dayCount,
+            activeDayCount,
+            qty,
+            amt,
+            avgDailyAmt: amt / divisorDays,
+            avgDailyQty: qty / divisorDays,
             netSales: Number(g.netSales ?? 0),
             checkCount: Number(g.checkCount ?? 0),
             activeStoreCount: Number(g.activeStoreCount ?? 0),
@@ -704,11 +796,13 @@ promotionsRouter.post('/yoy-comparison', async (req: AuthenticatedRequest, res) 
 
     res.json({
       filters: {
-        locationName: isAllStores ? 'ALL' : trimmedLocation,
+        locationName: locationSelection.locationLabel,
+        locationNames: locationSelection.selectedLocations,
         dateFrom: fromStr,
         dateTo: toStr,
         itemNumbers,
-        yearsBack: clampedYears,
+        yearsBack: periodMode === 'custom' ? slices.length : clampedYears,
+        periodMode,
       },
       years,
       byPromo,
@@ -723,14 +817,135 @@ promotionsRouter.post('/yoy-comparison', async (req: AuthenticatedRequest, res) 
 });
 
 /**
+ * POST /api/reports/promotions/yoy-detect-dates
+ * Searches ±45 days around each prior year's shifted period (scoped to selected store(s) and promo SKU(s))
+ * to suggest actual promo run dates when launch dates shift year-to-year (e.g. Mar 14-15 vs Mar 20-21).
+ */
+promotionsRouter.post('/yoy-detect-dates', async (req: AuthenticatedRequest, res) => {
+  const { dateFrom, dateTo, yearsBack } = req.body ?? {};
+  const locationSelection = resolveLocationSelection(req.body);
+
+  if (!locationSelection) {
+    res.status(400).json({ error: 'Store / Location selection is required.' });
+    return;
+  }
+
+  const fromStr = String(dateFrom ?? '').trim();
+  const toStr = String(dateTo ?? '').trim();
+  if (!ISO_DATE_RE.test(fromStr) || !ISO_DATE_RE.test(toStr) || toStr < fromStr) {
+    res.status(400).json({ error: 'Valid Date From and Date To (YYYY-MM-DD) are required.' });
+    return;
+  }
+
+  const parsedYears = Number(yearsBack);
+  const clampedYears = parsedYears === 2 || parsedYears === 5 ? parsedYears : 3;
+  const itemNumbers = parsePromoItemNumbers(req.body);
+  const SEARCH_BUFFER_DAYS = 45;
+
+  try {
+    const pool = await getPool();
+    const meta = await resolveDtsDetailsMeta(pool);
+    const hasDirectMajor = Boolean(meta.majorCol);
+    const majorExpr = hasDirectMajor ? `d.[${meta.majorCol}]` : `o.majorgroup`;
+    const joinClause = !hasDirectMajor
+      ? `LEFT JOIN dbo.dts_object o ON CAST(d.ITEMNUMBER AS VARCHAR(50)) = CAST(o.itemnumber AS VARCHAR(50))`
+      : '';
+
+    const slices = Array.from({ length: clampedYears }, (_, idx) => {
+      const delta = -(clampedYears - 1 - idx);
+      const shiftedFrom = shiftIsoDateByYears(fromStr, delta);
+      const shiftedTo = shiftIsoDateByYears(toStr, delta);
+      const endYear = Number(shiftedTo.slice(0, 4));
+      return { delta, year: endYear, periodLabel: String(endYear), shiftedFrom, shiftedTo };
+    });
+
+    const detected = await Promise.all(
+      slices.map(async (slice) => {
+        // Keep the latest (current) slice anchored to the user's selected dates
+        if (slice.delta === 0) {
+          return {
+            year: slice.year,
+            periodLabel: slice.periodLabel,
+            shiftedFrom: slice.shiftedFrom,
+            shiftedTo: slice.shiftedTo,
+            suggestedFrom: slice.shiftedFrom,
+            suggestedTo: slice.shiftedTo,
+            activeDays: daysBetweenIso(slice.shiftedFrom, slice.shiftedTo) + 1,
+            found: true,
+          };
+        }
+
+        const winFrom = shiftIsoDateByDays(slice.shiftedFrom, -SEARCH_BUFFER_DAYS);
+        const winTo = shiftIsoDateByDays(slice.shiftedTo, SEARCH_BUFFER_DAYS);
+
+        const detectReq = pool
+          .request()
+          .input('winFrom', sql.Date, winFrom)
+          .input('winTo', sql.Date, winTo);
+
+        const locWhere = applyLocationFilterSql(
+          detectReq,
+          locationSelection,
+          req.allowedStoreNames,
+          'd.locationname'
+        );
+        const promoWhere = applyPromoFilterSql(detectReq, itemNumbers, '', 'd');
+
+        const detectRes = await detectReq.query(`
+          SELECT
+            MIN(d.businessdate) AS minDate,
+            MAX(d.businessdate) AS maxDate,
+            COUNT(DISTINCT d.businessdate) AS activeDays
+          FROM dbo.dts_details d
+          ${joinClause}
+          WHERE ${majorExpr} = 'Promotion'
+            AND d.TRANSACTIONTYPE = 'Item Sale'
+            AND d.businessdate BETWEEN @winFrom AND @winTo
+            ${locWhere}
+            ${promoWhere}
+        `);
+
+        const row = detectRes.recordset[0] ?? {};
+        const minDate = row.minDate ? formatDateOnly(row.minDate) : '';
+        const maxDate = row.maxDate ? formatDateOnly(row.maxDate) : '';
+        const activeDays = Number(row.activeDays ?? 0);
+        const found = Boolean(minDate && maxDate && activeDays > 0);
+
+        return {
+          year: slice.year,
+          periodLabel: slice.periodLabel,
+          shiftedFrom: slice.shiftedFrom,
+          shiftedTo: slice.shiftedTo,
+          suggestedFrom: found ? minDate : slice.shiftedFrom,
+          suggestedTo: found ? maxDate : slice.shiftedTo,
+          activeDays,
+          found,
+        };
+      })
+    );
+
+    res.json({
+      searchBufferDays: SEARCH_BUFFER_DAYS,
+      periods: detected,
+    });
+  } catch (error) {
+    console.error('Error auto-detecting prior promo run dates:', error);
+    res.status(500).json({
+      error: `Failed to auto-detect promo run dates: ${(error as Error).message}`,
+    });
+  }
+});
+
+/**
  * POST /api/reports/promotions/hourly
  * Hourly distribution (00..23 via DATEPART(HOUR, TRANSDATETIME)) for selected promos,
  * returning both Combined totals and per-promo series for instant client-side isolation.
  */
 promotionsRouter.post('/hourly', async (req: AuthenticatedRequest, res) => {
-  const { locationName, dateFrom, dateTo } = req.body ?? {};
+  const { dateFrom, dateTo } = req.body ?? {};
+  const locationSelection = resolveLocationSelection(req.body);
 
-  if (!locationName || typeof locationName !== 'string' || !locationName.trim()) {
+  if (!locationSelection) {
     res.status(400).json({ error: 'Store / Location selection is required.' });
     return;
   }
@@ -747,8 +962,6 @@ promotionsRouter.post('/hourly', async (req: AuthenticatedRequest, res) => {
     return;
   }
 
-  const trimmedLocation = locationName.trim();
-  const isAllStores = isAllToken(trimmedLocation);
   const itemNumbers = parsePromoItemNumbers(req.body);
 
   try {
@@ -760,7 +973,8 @@ promotionsRouter.post('/hourly', async (req: AuthenticatedRequest, res) => {
         supported: false,
         reason: 'Transaction timestamp (TRANSDATETIME) is not available in dbo.dts_details.',
         filters: {
-          locationName: isAllStores ? 'ALL' : trimmedLocation,
+          locationName: locationSelection.locationLabel,
+          locationNames: locationSelection.selectedLocations,
           dateFrom: fromStr,
           dateTo: toStr,
           itemNumbers,
@@ -789,22 +1003,26 @@ promotionsRouter.post('/hourly', async (req: AuthenticatedRequest, res) => {
 
     const combinedReq = pool
       .request()
-      .input('locationName', sql.VarChar(100), trimmedLocation)
       .input('dateFrom', sql.Date, fromStr)
       .input('dateTo', sql.Date, toStr);
 
     const perPromoReq = pool
       .request()
-      .input('locationName', sql.VarChar(100), trimmedLocation)
       .input('dateFrom', sql.Date, fromStr)
       .input('dateTo', sql.Date, toStr);
 
-    let combinedLocWhere = isAllStores ? '' : 'AND d.locationname = @locationName';
-    let perPromoLocWhere = isAllStores ? '' : 'AND d.locationname = @locationName';
-    if (isAllStores) {
-      combinedLocWhere = allowedStoresSql(combinedReq, req.allowedStoreNames, 'd.locationname');
-      perPromoLocWhere = allowedStoresSql(perPromoReq, req.allowedStoreNames, 'd.locationname');
-    }
+    const combinedLocWhere = applyLocationFilterSql(
+      combinedReq,
+      locationSelection,
+      req.allowedStoreNames,
+      'd.locationname'
+    );
+    const perPromoLocWhere = applyLocationFilterSql(
+      perPromoReq,
+      locationSelection,
+      req.allowedStoreNames,
+      'd.locationname'
+    );
 
     const combinedPromoWhere = applyPromoFilterSql(combinedReq, itemNumbers, '', 'd');
     const perPromoFilterWhere = applyPromoFilterSql(perPromoReq, itemNumbers, '', 'd');
@@ -946,7 +1164,8 @@ promotionsRouter.post('/hourly', async (req: AuthenticatedRequest, res) => {
     res.json({
       supported: true,
       filters: {
-        locationName: isAllStores ? 'ALL' : trimmedLocation,
+        locationName: locationSelection.locationLabel,
+        locationNames: locationSelection.selectedLocations,
         dateFrom: fromStr,
         dateTo: toStr,
         itemNumbers,
@@ -968,7 +1187,7 @@ promotionsRouter.post('/hourly', async (req: AuthenticatedRequest, res) => {
  * Returns Target Promotion, Bundled (zero-price component), and Co-Sold items on those receipts.
  */
 promotionsRouter.post('/check-details', async (req: AuthenticatedRequest, res) => {
-  const { locationName, itemNumber, itemName, dateFrom, dateTo } = req.body ?? {};
+  const { itemNumber, itemName, dateFrom, dateTo } = req.body ?? {};
 
   if (!itemNumber || String(itemNumber).trim() === '') {
     res.status(400).json({ error: 'Promotion Item Number is required for check details.' });
@@ -981,8 +1200,12 @@ promotionsRouter.post('/check-details', async (req: AuthenticatedRequest, res) =
   }
 
   const trimmedItemNumber = String(itemNumber).trim();
-  const trimmedLocation = typeof locationName === 'string' ? locationName.trim() : 'ALL';
-  const isAllStores = !trimmedLocation || isAllToken(trimmedLocation);
+  const locationSelection = resolveLocationSelection(req.body) ?? {
+    isAllStores: true,
+    isMultiStore: true,
+    selectedLocations: [],
+    locationLabel: 'ALL',
+  };
 
   try {
     const pool = await getPool();
@@ -999,17 +1222,18 @@ promotionsRouter.post('/check-details', async (req: AuthenticatedRequest, res) =
       : '';
 
     const checkKeyCol = meta.hasGuestCheckId ? 'GUESTCHECKID' : 'FCRINVNUM';
-    let locationFilterPromo = isAllStores ? '' : 'AND p.locationname = @locationName';
 
     const pairedReq = pool
       .request()
-      .input('locationName', sql.VarChar(100), trimmedLocation)
       .input('itemNumber', sql.VarChar(50), trimmedItemNumber)
       .input('dateFrom', sql.Date, dateFrom)
       .input('dateTo', sql.Date, dateTo);
-    if (isAllStores) {
-      locationFilterPromo = allowedStoresSql(pairedReq, req.allowedStoreNames, 'p.locationname');
-    }
+    const locationFilterPromo = applyLocationFilterSql(
+      pairedReq,
+      locationSelection,
+      req.allowedStoreNames,
+      'p.locationname'
+    );
 
     // Paired, Bundled, and Co-Sold items across ALL checks that contained this promotion item
     const pairedQuery = `
@@ -1086,7 +1310,8 @@ promotionsRouter.post('/check-details', async (req: AuthenticatedRequest, res) =
           typeof itemName === 'string' && itemName.trim()
             ? itemName.trim()
             : targetPromoRow?.itemName ?? '',
-        locationName: isAllStores ? 'ALL' : trimmedLocation,
+        locationName: locationSelection.locationLabel,
+        locationNames: locationSelection.selectedLocations,
         dateFrom,
         dateTo,
         totalChecksMatched: targetPromoRow?.checkFrequency ?? 0,

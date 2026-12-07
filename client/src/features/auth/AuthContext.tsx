@@ -43,7 +43,7 @@ export interface User {
 
 export function hasModuleAccess(user: User | null | undefined, page: string): boolean {
   if (!user) return false;
-  if (page === 'user-management') return user.access === 'admin';
+  if (page === 'user-management' || page === 'promo-sku-tags') return user.access === 'admin';
   if (user.access === 'admin') return true;
   if (page === 'hourly-sales' || page === 'tender-listing') return false;
   if (!user.allowedModules) return true;

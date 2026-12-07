@@ -2,10 +2,11 @@ import { Router } from 'express';
 import { getPool, sql } from '../../database/db.js';
 import { requireAuth, type AuthenticatedRequest } from '../auth/auth.middleware.js';
 import {
-  allowedStoresSql,
+  applyLocationFilterSql,
   enforceStoreScope,
-  isAllToken,
   listScopedStoresHandler,
+  resolveLocationSelection,
+  type ResolvedLocationFilter,
 } from '../auth/storeScope.js';
 
 export const menuItemRouter = Router();
@@ -383,11 +384,13 @@ function resolveQueryPlan(
 
 function checkRawAllStoresGuardrail(
   plan: QueryPlan,
-  isAllStores: boolean,
+  locationSelection: ResolvedLocationFilter,
   tableLabel: string,
   coverage: CoverageWindow | null
 ): string | null {
-  if (!isAllStores || plan.mode !== 'raw' || !plan.rawFrom || !plan.rawTo) {
+  const isHeavyMultiRaw =
+    locationSelection.isAllStores || locationSelection.selectedLocations.length > 10;
+  if (!isHeavyMultiRaw || plan.mode !== 'raw' || !plan.rawFrom || !plan.rawTo) {
     return null;
   }
   const spanDays = daysBetweenIso(plan.rawFrom, plan.rawTo) + 1;
@@ -399,21 +402,16 @@ function checkRawAllStoresGuardrail(
     ? `${tableLabel} currently covers ${coverage.minDate} to ${coverage.maxDate}. Backfill the requested dates using dbo.usp_Backfill_agg_daily_menuitem.`
     : `${tableLabel} is not populated yet. Run database/007_menu_item_aggregates.sql and dbo.usp_Backfill_agg_daily_menuitem to enable fast multi-month ALL STORES queries.`;
 
-  return `ALL STORES raw query is limited to ${MAX_RAW_ALL_STORES_DAYS} days when pre-aggregated data is unavailable (requested ${spanDays} days). ${coverageHint}`;
+  return `Multi-store raw query is limited to ${MAX_RAW_ALL_STORES_DAYS} days when pre-aggregated data is unavailable (requested ${spanDays} days). ${coverageHint}`;
 }
 
 function buildLocationFilter(
   request: sql.Request,
-  isAllStores: boolean,
-  trimmedLocation: string,
+  locationSelection: ResolvedLocationFilter,
   allowedStores: string[] | undefined,
   columnExpr: string
 ): string {
-  if (isAllStores) {
-    return allowedStoresSql(request, allowedStores, columnExpr);
-  }
-  request.input('locationName', sql.VarChar(100), trimmedLocation);
-  return `AND ${columnExpr} = @locationName`;
+  return applyLocationFilterSql(request, locationSelection, allowedStores, columnExpr);
 }
 
 // ============================================================================
@@ -424,25 +422,20 @@ async function querySalesTypeFromAgg(params: {
   pool: sql.ConnectionPool;
   dateFrom: string;
   dateTo: string;
-  isAllStores: boolean;
-  trimmedLocation: string;
+  locationSelection: ResolvedLocationFilter;
   allowedStores: string[] | undefined;
 }): Promise<SalesTypeRow[]> {
-  const { pool, dateFrom, dateTo, isAllStores, trimmedLocation, allowedStores } = params;
+  const { pool, dateFrom, dateTo, locationSelection, allowedStores } = params;
   const request = pool
     .request()
     .input('dateFrom', sql.Date, dateFrom)
     .input('dateTo', sql.Date, dateTo);
 
-  const locWhere = buildLocationFilter(
-    request,
-    isAllStores,
-    trimmedLocation,
-    allowedStores,
-    'locationname'
-  );
-  const locSelect = isAllStores ? `'ALL' AS Locationname` : 'locationname AS Locationname';
-  const locGroup = isAllStores ? '' : 'locationname,';
+  const locWhere = buildLocationFilter(request, locationSelection, allowedStores, 'locationname');
+  const locSelect = locationSelection.isMultiStore
+    ? `'ALL' AS Locationname`
+    : 'locationname AS Locationname';
+  const locGroup = locationSelection.isMultiStore ? '' : 'locationname,';
 
   const result = await request.query(`
     SELECT
@@ -467,7 +460,9 @@ async function querySalesTypeFromAgg(params: {
   `);
 
   return result.recordset.map((row) => ({
-    locationName: isAllStores ? 'ALL' : String(row.Locationname ?? trimmedLocation),
+    locationName: locationSelection.isMultiStore
+      ? locationSelection.locationLabel
+      : String(row.Locationname ?? locationSelection.locationLabel),
     itemNumber: String(row.ITEMNUMBER ?? '').trim(),
     itemName: String(row.ITEMNAME ?? '').trim(),
     qty: Number(row.qty ?? 0),
@@ -482,25 +477,18 @@ async function querySalesTypeFromRaw(params: {
   pool: sql.ConnectionPool;
   dateFrom: string;
   dateTo: string;
-  isAllStores: boolean;
-  trimmedLocation: string;
+  locationSelection: ResolvedLocationFilter;
   allowedStores: string[] | undefined;
 }): Promise<SalesTypeRow[]> {
-  const { pool, dateFrom, dateTo, isAllStores, trimmedLocation, allowedStores } = params;
+  const { pool, dateFrom, dateTo, locationSelection, allowedStores } = params;
   const request = pool
     .request()
     .input('dateFrom', sql.Date, dateFrom)
     .input('dateTo', sql.Date, dateTo);
 
-  const locWhere = buildLocationFilter(
-    request,
-    isAllStores,
-    trimmedLocation,
-    allowedStores,
-    'locationname'
-  );
-  const locSelect = isAllStores ? `'ALL' AS Locationname` : 'Locationname';
-  const locGroup = isAllStores ? '' : 'Locationname,';
+  const locWhere = buildLocationFilter(request, locationSelection, allowedStores, 'locationname');
+  const locSelect = locationSelection.isMultiStore ? `'ALL' AS Locationname` : 'Locationname';
+  const locGroup = locationSelection.isMultiStore ? '' : 'Locationname,';
 
   const result = await request.query(`
     SELECT
@@ -536,7 +524,9 @@ async function querySalesTypeFromRaw(params: {
   `);
 
   return result.recordset.map((row) => ({
-    locationName: isAllStores ? 'ALL' : String(row.Locationname ?? trimmedLocation),
+    locationName: locationSelection.isMultiStore
+      ? locationSelection.locationLabel
+      : String(row.Locationname ?? locationSelection.locationLabel),
     itemNumber: String(row.ITEMNUMBER ?? '').trim(),
     itemName: String(row.ITEMNAME ?? '').trim(),
     qty: Number(row.qty ?? 0),
@@ -579,15 +569,14 @@ async function querySummaryFromAgg(params: {
   pool: sql.ConnectionPool;
   dateFrom: string;
   dateTo: string;
-  isAllStores: boolean;
-  trimmedLocation: string;
+  locationSelection: ResolvedLocationFilter;
   allowedStores: string[] | undefined;
 }): Promise<{
   rows: SummaryRow[];
   dailyTrend: DailyTrendRow[];
   storeTrend: StoreTrendRow[];
 }> {
-  const { pool, dateFrom, dateTo, isAllStores, trimmedLocation, allowedStores } = params;
+  const { pool, dateFrom, dateTo, locationSelection, allowedStores } = params;
 
   const summaryReq = pool
     .request()
@@ -600,23 +589,23 @@ async function querySummaryFromAgg(params: {
 
   const summaryLocWhere = buildLocationFilter(
     summaryReq,
-    isAllStores,
-    trimmedLocation,
+    locationSelection,
     allowedStores,
     'locationname'
   );
   const trendLocWhere = buildLocationFilter(
     trendReq,
-    isAllStores,
-    trimmedLocation,
+    locationSelection,
     allowedStores,
     'locationname'
   );
 
-  const locSelect = isAllStores ? `'ALL' AS Locationname` : 'locationname AS Locationname';
-  const locGroup = isAllStores ? '' : 'locationname,';
+  const locSelect = locationSelection.isMultiStore
+    ? `'ALL' AS Locationname`
+    : 'locationname AS Locationname';
+  const locGroup = locationSelection.isMultiStore ? '' : 'locationname,';
 
-  const storeTrendPromise = isAllStores
+  const storeTrendPromise = locationSelection.isMultiStore
     ? (() => {
         const storeReq = pool
           .request()
@@ -624,8 +613,7 @@ async function querySummaryFromAgg(params: {
           .input('dateTo', sql.Date, dateTo);
         const storeLocWhere = buildLocationFilter(
           storeReq,
-          true,
-          trimmedLocation,
+          locationSelection,
           allowedStores,
           'locationname'
         );
@@ -684,7 +672,9 @@ async function querySummaryFromAgg(params: {
 
   return {
     rows: summaryRes.recordset.map((r) => ({
-      locationName: isAllStores ? 'ALL' : String(r.Locationname ?? trimmedLocation),
+      locationName: locationSelection.isMultiStore
+        ? locationSelection.locationLabel
+        : String(r.Locationname ?? locationSelection.locationLabel),
       itemNumber: String(r.ITEMNUMBER ?? '').trim(),
       itemName: String(r.ITEMNAME ?? '').trim(),
       majorGroup: String(r.MajorGroup ?? '').trim() || 'Uncategorized',
@@ -724,15 +714,14 @@ async function querySummaryFromRaw(params: {
   meta: DtsDetailsMeta;
   dateFrom: string;
   dateTo: string;
-  isAllStores: boolean;
-  trimmedLocation: string;
+  locationSelection: ResolvedLocationFilter;
   allowedStores: string[] | undefined;
 }): Promise<{
   rows: SummaryRow[];
   dailyTrend: DailyTrendRow[];
   storeTrend: StoreTrendRow[];
 }> {
-  const { pool, meta, dateFrom, dateTo, isAllStores, trimmedLocation, allowedStores } = params;
+  const { pool, meta, dateFrom, dateTo, locationSelection, allowedStores } = params;
 
   const hasDirectMajor = Boolean(meta.majorCol);
   const hasDirectFamily = Boolean(meta.familyCol);
@@ -744,14 +733,15 @@ async function querySummaryFromRaw(params: {
     .input('dateTo', sql.Date, dateTo);
   const summaryLocWhere = buildLocationFilter(
     summaryReq,
-    isAllStores,
-    trimmedLocation,
+    locationSelection,
     allowedStores,
     'd.locationname'
   );
 
-  const locSelect = isAllStores ? `'ALL' AS Locationname` : 'd.locationname AS Locationname';
-  const locGroup = isAllStores ? '' : 'd.locationname,';
+  const locSelect = locationSelection.isMultiStore
+    ? `'ALL' AS Locationname`
+    : 'd.locationname AS Locationname';
+  const locGroup = locationSelection.isMultiStore ? '' : 'd.locationname,';
   const rawMajorSelect = hasDirectMajor
     ? `MAX(CAST(d.[${meta.majorCol}] AS VARCHAR(100))) AS MajorGroup`
     : `CAST(NULL AS VARCHAR(100)) AS MajorGroup`;
@@ -849,14 +839,13 @@ async function querySummaryFromRaw(params: {
     .input('dateTo', sql.Date, dateTo);
   const trendLocWhere = buildLocationFilter(
     trendReq,
-    isAllStores,
-    trimmedLocation,
+    locationSelection,
     allowedStores,
     'locationname'
   );
 
   // Single pass grouped by (businessdate, locationname) powers BOTH dailyTrend and storeTrend
-  const trendSql = isAllStores
+  const trendSql = locationSelection.isMultiStore
     ? `
       SELECT
         businessdate,
@@ -907,10 +896,10 @@ async function querySummaryFromRaw(params: {
       ORDER BY businessdate ASC
     `;
 
-  // Run sequentially when ALL STORES raw fallback is hit to avoid parallel I/O thrash on 200M rows
+  // Run sequentially when multi-store raw fallback is hit to avoid parallel I/O thrash on 200M rows
   let summaryRes: sql.IResult<Record<string, unknown>>;
   let trendRes: sql.IResult<Record<string, unknown>>;
-  if (isAllStores) {
+  if (locationSelection.isMultiStore) {
     summaryRes = await summaryReq.query(summarySql);
     trendRes = await trendReq.query(trendSql);
   } else {
@@ -921,7 +910,9 @@ async function querySummaryFromRaw(params: {
   }
 
   const rows: SummaryRow[] = summaryRes.recordset.map((r) => ({
-    locationName: isAllStores ? 'ALL' : String(r.Locationname ?? trimmedLocation),
+    locationName: locationSelection.isMultiStore
+      ? locationSelection.locationLabel
+      : String(r.Locationname ?? locationSelection.locationLabel),
     itemNumber: String(r.ITEMNUMBER ?? '').trim(),
     itemName: String(r.ITEMNAME ?? '').trim(),
     majorGroup: String(r.MajorGroup ?? '').trim() || 'Uncategorized',
@@ -932,7 +923,7 @@ async function querySummaryFromRaw(params: {
     netSales: Number(r.netsales ?? 0),
   }));
 
-  if (!isAllStores) {
+  if (!locationSelection.isMultiStore) {
     return {
       rows,
       dailyTrend: trendRes.recordset.map((r) => ({
@@ -1192,22 +1183,15 @@ async function queryHourlyFromAgg(params: {
   pool: sql.ConnectionPool;
   dateFrom: string;
   dateTo: string;
-  isAllStores: boolean;
-  trimmedLocation: string;
+  locationSelection: ResolvedLocationFilter;
   allowedStores: string[] | undefined;
 }): Promise<RawHourlyGroupRow[]> {
-  const { pool, dateFrom, dateTo, isAllStores, trimmedLocation, allowedStores } = params;
+  const { pool, dateFrom, dateTo, locationSelection, allowedStores } = params;
   const request = pool
     .request()
     .input('dateFrom', sql.Date, dateFrom)
     .input('dateTo', sql.Date, dateTo);
-  const locWhere = buildLocationFilter(
-    request,
-    isAllStores,
-    trimmedLocation,
-    allowedStores,
-    'locationname'
-  );
+  const locWhere = buildLocationFilter(request, locationSelection, allowedStores, 'locationname');
 
   const res = await request.query(`
     SELECT
@@ -1247,22 +1231,15 @@ async function queryHourlyFromRaw(params: {
   meta: DtsDetailsMeta;
   dateFrom: string;
   dateTo: string;
-  isAllStores: boolean;
-  trimmedLocation: string;
+  locationSelection: ResolvedLocationFilter;
   allowedStores: string[] | undefined;
 }): Promise<RawHourlyGroupRow[]> {
-  const { pool, meta, dateFrom, dateTo, isAllStores, trimmedLocation, allowedStores } = params;
+  const { pool, meta, dateFrom, dateTo, locationSelection, allowedStores } = params;
   const request = pool
     .request()
     .input('dateFrom', sql.Date, dateFrom)
     .input('dateTo', sql.Date, dateTo);
-  const locWhere = buildLocationFilter(
-    request,
-    isAllStores,
-    trimmedLocation,
-    allowedStores,
-    'd.locationname'
-  );
+  const locWhere = buildLocationFilter(request, locationSelection, allowedStores, 'd.locationname');
 
   const hasDirectMajor = Boolean(meta.majorCol);
   const hasDirectFamily = Boolean(meta.familyCol);
@@ -1529,9 +1506,10 @@ menuItemRouter.get('/stores', listScopedStoresHandler);
  * Queries Menu Item by Sales Type using dbo.agg_daily_menuitem (or hybrid / optimized raw fallback)
  */
 menuItemRouter.post('/by-sales-type', async (req: AuthenticatedRequest, res) => {
-  const { locationName, dateFrom, dateTo } = req.body ?? {};
+  const { dateFrom, dateTo } = req.body ?? {};
+  const locationSelection = resolveLocationSelection(req.body);
 
-  if (!locationName || typeof locationName !== 'string' || !locationName.trim()) {
+  if (!locationSelection) {
     res.status(400).json({ error: 'Store / Location name is required.' });
     return;
   }
@@ -1548,9 +1526,6 @@ menuItemRouter.post('/by-sales-type', async (req: AuthenticatedRequest, res) => 
     return;
   }
 
-  const trimmedLocation = locationName.trim();
-  const isAllStores = isAllToken(trimmedLocation);
-
   try {
     const pool = await getPool();
     const coverage = await getAggMenuItemCoverage(pool);
@@ -1558,7 +1533,7 @@ menuItemRouter.post('/by-sales-type', async (req: AuthenticatedRequest, res) => 
 
     const guardrailError = checkRawAllStoresGuardrail(
       plan,
-      isAllStores,
+      locationSelection,
       'dbo.agg_daily_menuitem',
       coverage.daily
     );
@@ -1573,8 +1548,7 @@ menuItemRouter.post('/by-sales-type', async (req: AuthenticatedRequest, res) => 
         pool,
         dateFrom: plan.aggFrom!,
         dateTo: plan.aggTo!,
-        isAllStores,
-        trimmedLocation,
+        locationSelection,
         allowedStores: req.allowedStoreNames,
       });
     } else if (plan.mode === 'hybrid') {
@@ -1583,16 +1557,14 @@ menuItemRouter.post('/by-sales-type', async (req: AuthenticatedRequest, res) => 
           pool,
           dateFrom: plan.aggFrom!,
           dateTo: plan.aggTo!,
-          isAllStores,
-          trimmedLocation,
+          locationSelection,
           allowedStores: req.allowedStoreNames,
         }),
         querySalesTypeFromRaw({
           pool,
           dateFrom: plan.rawFrom!,
           dateTo: plan.rawTo!,
-          isAllStores,
-          trimmedLocation,
+          locationSelection,
           allowedStores: req.allowedStoreNames,
         }),
       ]);
@@ -1602,8 +1574,7 @@ menuItemRouter.post('/by-sales-type', async (req: AuthenticatedRequest, res) => 
         pool,
         dateFrom: plan.rawFrom!,
         dateTo: plan.rawTo!,
-        isAllStores,
-        trimmedLocation,
+        locationSelection,
         allowedStores: req.allowedStoreNames,
       });
     }
@@ -1625,7 +1596,8 @@ menuItemRouter.post('/by-sales-type', async (req: AuthenticatedRequest, res) => 
 
     res.json({
       filters: {
-        locationName: isAllStores ? 'ALL' : trimmedLocation,
+        locationName: locationSelection.locationLabel,
+        locationNames: locationSelection.selectedLocations,
         dateFrom: fromStr,
         dateTo: toStr,
       },
@@ -1645,13 +1617,14 @@ menuItemRouter.post('/by-sales-type', async (req: AuthenticatedRequest, res) => 
 
 /**
  * POST /api/reports/menu-item/summary
- * Queries Menu Item Summary + Daily Sales Trend (+ Per-Store Trend when ALL stores selected)
+ * Queries Menu Item Summary + Daily Sales Trend (+ Per-Store Trend when ALL or multiple stores selected)
  * using dbo.agg_daily_menuitem with hybrid / optimized raw fallback.
  */
 menuItemRouter.post('/summary', async (req: AuthenticatedRequest, res) => {
-  const { locationName, dateFrom, dateTo } = req.body ?? {};
+  const { dateFrom, dateTo } = req.body ?? {};
+  const locationSelection = resolveLocationSelection(req.body);
 
-  if (!locationName || typeof locationName !== 'string' || !locationName.trim()) {
+  if (!locationSelection) {
     res.status(400).json({ error: 'Store / Location name is required.' });
     return;
   }
@@ -1668,9 +1641,6 @@ menuItemRouter.post('/summary', async (req: AuthenticatedRequest, res) => {
     return;
   }
 
-  const trimmedLocation = locationName.trim();
-  const isAllStores = isAllToken(trimmedLocation);
-
   try {
     const pool = await getPool();
     const coverage = await getAggMenuItemCoverage(pool);
@@ -1678,7 +1648,7 @@ menuItemRouter.post('/summary', async (req: AuthenticatedRequest, res) => {
 
     const guardrailError = checkRawAllStoresGuardrail(
       plan,
-      isAllStores,
+      locationSelection,
       'dbo.agg_daily_menuitem',
       coverage.daily
     );
@@ -1698,8 +1668,7 @@ menuItemRouter.post('/summary', async (req: AuthenticatedRequest, res) => {
         pool,
         dateFrom: plan.aggFrom!,
         dateTo: plan.aggTo!,
-        isAllStores,
-        trimmedLocation,
+        locationSelection,
         allowedStores: req.allowedStoreNames,
       });
     } else if (plan.mode === 'hybrid') {
@@ -1709,8 +1678,7 @@ menuItemRouter.post('/summary', async (req: AuthenticatedRequest, res) => {
           pool,
           dateFrom: plan.aggFrom!,
           dateTo: plan.aggTo!,
-          isAllStores,
-          trimmedLocation,
+          locationSelection,
           allowedStores: req.allowedStoreNames,
         }),
         querySummaryFromRaw({
@@ -1718,8 +1686,7 @@ menuItemRouter.post('/summary', async (req: AuthenticatedRequest, res) => {
           meta,
           dateFrom: plan.rawFrom!,
           dateTo: plan.rawTo!,
-          isAllStores,
-          trimmedLocation,
+          locationSelection,
           allowedStores: req.allowedStoreNames,
         }),
       ]);
@@ -1731,8 +1698,7 @@ menuItemRouter.post('/summary', async (req: AuthenticatedRequest, res) => {
         meta,
         dateFrom: plan.rawFrom!,
         dateTo: plan.rawTo!,
-        isAllStores,
-        trimmedLocation,
+        locationSelection,
         allowedStores: req.allowedStoreNames,
       });
     }
@@ -1757,7 +1723,8 @@ menuItemRouter.post('/summary', async (req: AuthenticatedRequest, res) => {
 
     res.json({
       filters: {
-        locationName: isAllStores ? 'ALL' : trimmedLocation,
+        locationName: locationSelection.locationLabel,
+        locationNames: locationSelection.selectedLocations,
         dateFrom: fromStr,
         dateTo: toStr,
       },
@@ -1784,9 +1751,10 @@ menuItemRouter.post('/summary', async (req: AuthenticatedRequest, res) => {
  * powered by dbo.agg_hourly_menuitem with hybrid / optimized raw fallback.
  */
 menuItemRouter.post('/hourly', async (req: AuthenticatedRequest, res) => {
-  const { locationName, dateFrom, dateTo } = req.body ?? {};
+  const { dateFrom, dateTo } = req.body ?? {};
+  const locationSelection = resolveLocationSelection(req.body);
 
-  if (!locationName || typeof locationName !== 'string' || !locationName.trim()) {
+  if (!locationSelection) {
     res.status(400).json({ error: 'Store / Location name is required.' });
     return;
   }
@@ -1803,9 +1771,6 @@ menuItemRouter.post('/hourly', async (req: AuthenticatedRequest, res) => {
     return;
   }
 
-  const trimmedLocation = locationName.trim();
-  const isAllStores = isAllToken(trimmedLocation);
-
   try {
     const pool = await getPool();
     const coverage = await getAggMenuItemCoverage(pool);
@@ -1813,7 +1778,7 @@ menuItemRouter.post('/hourly', async (req: AuthenticatedRequest, res) => {
 
     const guardrailError = checkRawAllStoresGuardrail(
       plan,
-      isAllStores,
+      locationSelection,
       'dbo.agg_hourly_menuitem',
       coverage.hourly
     );
@@ -1829,8 +1794,7 @@ menuItemRouter.post('/hourly', async (req: AuthenticatedRequest, res) => {
         pool,
         dateFrom: plan.aggFrom!,
         dateTo: plan.aggTo!,
-        isAllStores,
-        trimmedLocation,
+        locationSelection,
         allowedStores: req.allowedStoreNames,
       });
     } else {
@@ -1840,7 +1804,8 @@ menuItemRouter.post('/hourly', async (req: AuthenticatedRequest, res) => {
           supported: false,
           reason: 'Transaction timestamp (TRANSDATETIME) is not available in dbo.dts_details.',
           filters: {
-            locationName: isAllStores ? 'ALL' : trimmedLocation,
+            locationName: locationSelection.locationLabel,
+            locationNames: locationSelection.selectedLocations,
             dateFrom: fromStr,
             dateTo: toStr,
           },
@@ -1858,8 +1823,7 @@ menuItemRouter.post('/hourly', async (req: AuthenticatedRequest, res) => {
             pool,
             dateFrom: plan.aggFrom!,
             dateTo: plan.aggTo!,
-            isAllStores,
-            trimmedLocation,
+            locationSelection,
             allowedStores: req.allowedStoreNames,
           }),
           meta.hasTransDatetime
@@ -1868,8 +1832,7 @@ menuItemRouter.post('/hourly', async (req: AuthenticatedRequest, res) => {
                 meta,
                 dateFrom: plan.rawFrom!,
                 dateTo: plan.rawTo!,
-                isAllStores,
-                trimmedLocation,
+                locationSelection,
                 allowedStores: req.allowedStoreNames,
               })
             : Promise.resolve([]),
@@ -1881,8 +1844,7 @@ menuItemRouter.post('/hourly', async (req: AuthenticatedRequest, res) => {
           meta,
           dateFrom: plan.rawFrom!,
           dateTo: plan.rawTo!,
-          isAllStores,
-          trimmedLocation,
+          locationSelection,
           allowedStores: req.allowedStoreNames,
         });
       }
@@ -1898,7 +1860,8 @@ menuItemRouter.post('/hourly', async (req: AuthenticatedRequest, res) => {
     res.json({
       supported: true,
       filters: {
-        locationName: isAllStores ? 'ALL' : trimmedLocation,
+        locationName: locationSelection.locationLabel,
+        locationNames: locationSelection.selectedLocations,
         dateFrom: fromStr,
         dateTo: toStr,
       },
@@ -1957,24 +1920,17 @@ async function queryFocFromAgg(params: {
   pool: sql.ConnectionPool;
   dateFrom: string;
   dateTo: string;
-  isAllStores: boolean;
-  trimmedLocation: string;
+  locationSelection: ResolvedLocationFilter;
   allowedStores: string[] | undefined;
   orderTypes: string[];
 }): Promise<FocItemRow[]> {
-  const { pool, dateFrom, dateTo, isAllStores, trimmedLocation, allowedStores, orderTypes } = params;
+  const { pool, dateFrom, dateTo, locationSelection, allowedStores, orderTypes } = params;
   const request = pool
     .request()
     .input('dateFrom', sql.Date, dateFrom)
     .input('dateTo', sql.Date, dateTo);
 
-  const locWhere = buildLocationFilter(
-    request,
-    isAllStores,
-    trimmedLocation,
-    allowedStores,
-    'locationname'
-  );
+  const locWhere = buildLocationFilter(request, locationSelection, allowedStores, 'locationname');
   const otWhere = bindOrderTypeInClause(request, orderTypes, 'ordertypename');
 
   const res = await request.query(`
@@ -2019,8 +1975,7 @@ async function queryFocFromRaw(params: {
   orderTypeCol: string;
   dateFrom: string;
   dateTo: string;
-  isAllStores: boolean;
-  trimmedLocation: string;
+  locationSelection: ResolvedLocationFilter;
   allowedStores: string[] | undefined;
   orderTypes: string[];
 }): Promise<FocItemRow[]> {
@@ -2029,8 +1984,7 @@ async function queryFocFromRaw(params: {
     orderTypeCol,
     dateFrom,
     dateTo,
-    isAllStores,
-    trimmedLocation,
+    locationSelection,
     allowedStores,
     orderTypes,
   } = params;
@@ -2040,13 +1994,7 @@ async function queryFocFromRaw(params: {
     .input('dateFrom', sql.Date, dateFrom)
     .input('dateTo', sql.Date, dateTo);
 
-  const locWhere = buildLocationFilter(
-    request,
-    isAllStores,
-    trimmedLocation,
-    allowedStores,
-    'd.locationname'
-  );
+  const locWhere = buildLocationFilter(request, locationSelection, allowedStores, 'd.locationname');
   const otExpr = `LTRIM(RTRIM(CAST(d.[${orderTypeCol}] AS VARCHAR(100))))`;
   const otWhere = bindOrderTypeInClause(request, orderTypes, otExpr);
 
@@ -2129,9 +2077,10 @@ function mergeFocRows(lists: FocItemRow[][]): FocItemRow[] {
  * grouped by (locationname, ordertypename, itemnumber).
  */
 menuItemRouter.post('/by-foc', async (req: AuthenticatedRequest, res) => {
-  const { locationName, dateFrom, dateTo, orderTypes: requestedOrderTypes } = req.body ?? {};
+  const { dateFrom, dateTo, orderTypes: requestedOrderTypes } = req.body ?? {};
+  const locationSelection = resolveLocationSelection(req.body);
 
-  if (!locationName || typeof locationName !== 'string' || !locationName.trim()) {
+  if (!locationSelection) {
     res.status(400).json({ error: 'Store / Location name is required.' });
     return;
   }
@@ -2148,8 +2097,6 @@ menuItemRouter.post('/by-foc', async (req: AuthenticatedRequest, res) => {
     return;
   }
 
-  const trimmedLocation = locationName.trim();
-  const isAllStores = isAllToken(trimmedLocation);
   const effectiveOrderTypes = parseFocOrderTypes(requestedOrderTypes);
 
   try {
@@ -2159,7 +2106,7 @@ menuItemRouter.post('/by-foc', async (req: AuthenticatedRequest, res) => {
 
     const guardrailError = checkRawAllStoresGuardrail(
       plan,
-      isAllStores,
+      locationSelection,
       'dbo.agg_daily_menuitem (with ordertypename)',
       coverage.foc
     );
@@ -2174,8 +2121,7 @@ menuItemRouter.post('/by-foc', async (req: AuthenticatedRequest, res) => {
         pool,
         dateFrom: plan.aggFrom!,
         dateTo: plan.aggTo!,
-        isAllStores,
-        trimmedLocation,
+        locationSelection,
         allowedStores: req.allowedStoreNames,
         orderTypes: effectiveOrderTypes,
       });
@@ -2194,8 +2140,7 @@ menuItemRouter.post('/by-foc', async (req: AuthenticatedRequest, res) => {
             pool,
             dateFrom: plan.aggFrom!,
             dateTo: plan.aggTo!,
-            isAllStores,
-            trimmedLocation,
+            locationSelection,
             allowedStores: req.allowedStoreNames,
             orderTypes: effectiveOrderTypes,
           }),
@@ -2204,8 +2149,7 @@ menuItemRouter.post('/by-foc', async (req: AuthenticatedRequest, res) => {
             orderTypeCol: meta.orderTypeCol,
             dateFrom: plan.rawFrom!,
             dateTo: plan.rawTo!,
-            isAllStores,
-            trimmedLocation,
+            locationSelection,
             allowedStores: req.allowedStoreNames,
             orderTypes: effectiveOrderTypes,
           }),
@@ -2217,8 +2161,7 @@ menuItemRouter.post('/by-foc', async (req: AuthenticatedRequest, res) => {
           orderTypeCol: meta.orderTypeCol,
           dateFrom: plan.rawFrom!,
           dateTo: plan.rawTo!,
-          isAllStores,
-          trimmedLocation,
+          locationSelection,
           allowedStores: req.allowedStoreNames,
           orderTypes: effectiveOrderTypes,
         });
@@ -2238,7 +2181,8 @@ menuItemRouter.post('/by-foc', async (req: AuthenticatedRequest, res) => {
 
     res.json({
       filters: {
-        locationName: isAllStores ? 'ALL' : trimmedLocation,
+        locationName: locationSelection.locationLabel,
+        locationNames: locationSelection.selectedLocations,
         dateFrom: fromStr,
         dateTo: toStr,
       },

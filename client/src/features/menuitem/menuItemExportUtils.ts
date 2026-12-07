@@ -100,6 +100,7 @@ export interface MenuItemHourlyResponse {
 
 export interface MenuItemFilterMeta {
   locationName: string;
+  locationNames?: string[];
   dateFrom: string;
   dateTo: string;
   dataSource?: MenuItemDataSource;

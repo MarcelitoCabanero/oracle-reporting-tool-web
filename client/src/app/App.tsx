@@ -13,6 +13,7 @@ import { PromotionsReport } from '../features/promotions/PromotionsReport';
 import { SalesTargetReport } from '../features/salestarget/SalesTargetReport';
 import { AnnouncementsPage } from '../features/announcements/AnnouncementsPage';
 import { UserManagementPage } from '../features/admin/UserManagementPage';
+import { PromoSkuTagsPage } from '../features/admin/PromoSkuTagsPage';
 import { SessionTimeoutModal } from '../components/common/SessionTimeoutModal';
 import { ALL_MODULE_KEYS, hasModuleAccess, useAuth } from '../features/auth/AuthContext';
 import type { Page, Theme } from '../components/navigation/Sidebar';
@@ -35,6 +36,7 @@ const validPages: Page[] = [
   'deposit',
   'announcements',
   'user-management',
+  'promo-sku-tags',
 ];
 
 function getInitialTheme(): Theme {
@@ -234,6 +236,12 @@ export function App() {
             {canAccess('user-management') && (visitedPages['user-management'] || activePage === 'user-management') && (
               <div style={{ display: activePage === 'user-management' ? 'block' : 'none' }}>
                 <UserManagementPage />
+              </div>
+            )}
+
+            {canAccess('promo-sku-tags') && (visitedPages['promo-sku-tags'] || activePage === 'promo-sku-tags') && (
+              <div style={{ display: activePage === 'promo-sku-tags' ? 'block' : 'none' }}>
+                <PromoSkuTagsPage />
               </div>
             )}
 

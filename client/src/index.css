@@ -11445,3 +11445,248 @@ html[data-theme='dark'] .ann-dash-item {
 html[data-theme='dark'] .ann-dash-item:hover {
   background-color: rgba(255, 255, 255, 0.04);
 }
+
+/* ============================================================================
+   Shared / Generic Promo SKU Indicators & Dual-Mode YoY Custom Periods
+   ============================================================================ */
+
+.promo-shared-sku-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 0.68rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  background-color: #fef3c7;
+  color: #92400e;
+  border: 1px solid #fcd34d;
+  white-space: nowrap;
+}
+
+.promo-shared-sku-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  background-color: #fffbeb;
+  border: 1px solid #fde68a;
+  color: #78350f;
+}
+
+.promo-alias-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  background-color: #f1f5f9;
+  color: #334155;
+  border: 1px solid #cbd5e1;
+}
+
+.promo-multiselect-option-body {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+}
+
+.promo-multiselect-option-aliases {
+  font-size: 0.71rem;
+  color: #64748b;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.promo-sku-admin-row {
+  background-color: #ffffff;
+  border-color: #e2e8f0 !important;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+
+.promo-sku-admin-row:hover {
+  background-color: #f8fafc;
+}
+
+.promo-sku-admin-row.is-active {
+  background-color: rgba(255, 107, 26, 0.08);
+  border-color: var(--brand-orange) !important;
+}
+
+.promo-sku-toggle-box {
+  background-color: #f8fafc;
+  border-color: #e2e8f0 !important;
+}
+
+.promo-yoy-custom-bar {
+  padding: 12px 14px;
+  border-radius: 10px;
+  background-color: #f8fafc;
+  border: 1px solid #e2e8f0;
+}
+
+.promo-yoy-custom-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 10px;
+}
+
+.promo-yoy-custom-slice {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background-color: #ffffff;
+  border: 1px solid #e2e8f0;
+}
+
+.promo-yoy-custom-slice.is-latest {
+  border-color: rgba(255, 107, 26, 0.5);
+  background-color: rgba(255, 107, 26, 0.03);
+}
+
+html[data-theme='dark'] .promo-shared-sku-badge {
+  background-color: rgba(245, 158, 11, 0.2);
+  color: #fcd34d;
+  border-color: rgba(251, 191, 36, 0.4);
+}
+
+html[data-theme='dark'] .promo-shared-sku-banner {
+  background-color: rgba(245, 158, 11, 0.12);
+  border-color: rgba(251, 191, 36, 0.35);
+  color: #fde68a;
+}
+
+html[data-theme='dark'] .promo-alias-pill {
+  background-color: #1e293b;
+  color: #cbd5e1;
+  border-color: #334155;
+}
+
+html[data-theme='dark'] .promo-multiselect-option-aliases {
+  color: #94a3b8;
+}
+
+html[data-theme='dark'] .promo-sku-admin-row {
+  background-color: #151d25;
+  border-color: #293545 !important;
+  color: var(--text-primary);
+}
+
+html[data-theme='dark'] .promo-sku-admin-row:hover {
+  background-color: #1c2632;
+}
+
+html[data-theme='dark'] .promo-sku-admin-row.is-active {
+  background-color: rgba(255, 107, 26, 0.16);
+  border-color: rgba(255, 145, 77, 0.65) !important;
+}
+
+html[data-theme='dark'] .promo-sku-toggle-box,
+html[data-theme='dark'] .promo-yoy-custom-bar {
+  background-color: #151d25;
+  border-color: #293545 !important;
+}
+
+html[data-theme='dark'] .promo-yoy-custom-slice {
+  background-color: #1c2632;
+  border-color: #334155;
+}
+
+html[data-theme='dark'] .promo-yoy-custom-slice.is-latest {
+  border-color: rgba(255, 145, 77, 0.55);
+  background-color: rgba(255, 107, 26, 0.1);
+}
+
+.promo-sku-campaign-card {
+  background-color: #ffffff;
+  border-color: #e2e8f0 !important;
+  transition: border-color 0.14s ease, background-color 0.14s ease;
+}
+
+.promo-sku-campaign-card.is-editing {
+  border-color: var(--brand-orange) !important;
+  background-color: rgba(255, 107, 26, 0.05);
+}
+
+.promo-campaign-chip-btn {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  font-size: 0.76rem;
+  background-color: #ffffff;
+  color: #78350f;
+  border: 1px solid #f59e0b;
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease, transform 0.1s ease;
+}
+
+.promo-campaign-chip-btn:hover {
+  background-color: #fef3c7;
+  border-color: #d97706;
+}
+
+.promo-campaign-chip-btn.is-applied {
+  background-color: #d97706;
+  color: #ffffff;
+  border-color: #b45309;
+}
+
+.promo-campaign-chip-meta {
+  font-size: 0.71rem;
+  opacity: 0.85;
+}
+
+.promo-campaign-chip-match {
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 0.65rem;
+  font-weight: 700;
+  background-color: #fef3c7;
+  color: #92400e;
+  border: 1px solid #f59e0b;
+}
+
+.promo-campaign-chip-btn.is-applied .promo-campaign-chip-match {
+  background-color: rgba(255, 255, 255, 0.22);
+  color: #ffffff;
+  border-color: rgba(255, 255, 255, 0.45);
+}
+
+html[data-theme='dark'] .promo-sku-campaign-card {
+  background-color: #151d25;
+  border-color: #293545 !important;
+}
+
+html[data-theme='dark'] .promo-sku-campaign-card.is-editing {
+  border-color: rgba(255, 145, 77, 0.7) !important;
+  background-color: rgba(255, 107, 26, 0.12);
+}
+
+html[data-theme='dark'] .promo-campaign-chip-btn {
+  background-color: rgba(15, 23, 42, 0.7);
+  color: #fde68a;
+  border-color: rgba(251, 191, 36, 0.45);
+}
+
+html[data-theme='dark'] .promo-campaign-chip-btn:hover {
+  background-color: rgba(245, 158, 11, 0.24);
+  border-color: rgba(251, 191, 36, 0.7);
+}
+
+html[data-theme='dark'] .promo-campaign-chip-btn.is-applied {
+  background-color: #d97706;
+  color: #ffffff;
+  border-color: #f59e0b;
+}
+
+html[data-theme='dark'] .promo-campaign-chip-match {
+  background-color: rgba(245, 158, 11, 0.25);
+  color: #fcd34d;
+  border-color: rgba(251, 191, 36, 0.45);
+}

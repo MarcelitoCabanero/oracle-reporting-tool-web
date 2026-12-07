@@ -25,3 +25,7 @@ Execute in order against `OracleDB`:
 ## Store Announcements
 
 6. `008_create_dts_announcements.sql` — Idempotent creation script for `dbo.dts_announcements` and lookup index `IX_dts_announcements_active_location_created` supporting global (`location_name IS NULL`) and store-targeted announcements.
+
+## Promotion Shared / Generic SKU Tags
+
+7. `009_create_promo_sku_tags.sql` — Creates `dbo.tbl_promo_sku_tags` for flagging generic POS promo item numbers (e.g., `9711078`, `9711079`, `9811107`) reused across multiple campaigns, with searchable `CampaignAliases` and guidance `Notes` managed under Administration -> Promo SKU Tags.
