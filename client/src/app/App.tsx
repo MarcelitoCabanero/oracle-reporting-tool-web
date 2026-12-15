@@ -5,12 +5,14 @@ import { DashboardPage } from '../pages/DashboardPage';
 import { BomReport } from '../features/bom/BomReport';
 import { RofReport } from '../features/rof/RofReport';
 import { DepositMonitoring } from '../features/deposit/DepositMonitoring';
+import { ManpowerBudgetPage } from '../features/manpowerbudget/ManpowerBudgetPage';
 import { DepositNotificationProvider } from '../features/deposit/DepositNotificationContext';
 import { MenuItemReport } from '../features/menuitem/MenuItemReport';
 import { SystemSalesSummary } from '../features/systemsales/SystemSalesSummary';
 import { FinanceInsightDashboard } from '../features/financeinsight/FinanceInsightDashboard';
 import { PromotionsReport } from '../features/promotions/PromotionsReport';
 import { SalesTargetReport } from '../features/salestarget/SalesTargetReport';
+import { ViberSalesPage } from '../features/vibersales/ViberSalesPage';
 import { AnnouncementsPage } from '../features/announcements/AnnouncementsPage';
 import { UserManagementPage } from '../features/admin/UserManagementPage';
 import { PromoSkuTagsPage } from '../features/admin/PromoSkuTagsPage';
@@ -31,9 +33,11 @@ const validPages: Page[] = [
   'menu-item',
   'promotions',
   'sales-target',
+  'viber-sales',
   'tender-listing',
   'rof',
   'deposit',
+  'manpower-budget',
   'announcements',
   'user-management',
   'promo-sku-tags',
@@ -197,6 +201,12 @@ export function App() {
               </div>
             )}
 
+            {canAccess('manpower-budget') && (visitedPages['manpower-budget'] || activePage === 'manpower-budget') && (
+              <div style={{ display: activePage === 'manpower-budget' ? 'block' : 'none' }}>
+                <ManpowerBudgetPage />
+              </div>
+            )}
+
             {canAccess('menu-item') && (visitedPages['menu-item'] || activePage === 'menu-item') && (
               <div style={{ display: activePage === 'menu-item' ? 'block' : 'none' }}>
                 <MenuItemReport />
@@ -218,6 +228,12 @@ export function App() {
             {canAccess('sales-target') && (visitedPages['sales-target'] || activePage === 'sales-target') && (
               <div style={{ display: activePage === 'sales-target' ? 'block' : 'none' }}>
                 <SalesTargetReport />
+              </div>
+            )}
+
+            {canAccess('viber-sales') && (visitedPages['viber-sales'] || activePage === 'viber-sales') && (
+              <div style={{ display: activePage === 'viber-sales' ? 'block' : 'none' }}>
+                <ViberSalesPage />
               </div>
             )}
 

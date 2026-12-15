@@ -109,9 +109,6 @@ interface PromotionsSavedSession {
   selectedCatalogPromos?: string[]; // [] = ALL PROMOTIONS, non-empty = specific promo itemNumbers
   dateFrom: string;
   dateTo: string;
-  rows: PromotionSummaryRow[];
-  dailyTrend: PromotionDailyTrendRow[];
-  loadedFilters: PromotionFilterMeta | null;
   groupMode: GroupMode;
   selectedPromoItem: string;
   selectedStoreFilter: string;
@@ -342,14 +339,10 @@ export function PromotionsReport() {
     () => savedSession.dateTo ?? yesterdayString()
   );
 
-  // Report state
-  const [rows, setRows] = useState<PromotionSummaryRow[]>(() => savedSession.rows ?? []);
-  const [dailyTrend, setDailyTrend] = useState<PromotionDailyTrendRow[]>(
-    () => savedSession.dailyTrend ?? []
-  );
-  const [loadedFilters, setLoadedFilters] = useState<PromotionFilterMeta | null>(
-    () => savedSession.loadedFilters ?? null
-  );
+  // Report state (kept in memory across tab switches; never serialized to sessionStorage)
+  const [rows, setRows] = useState<PromotionSummaryRow[]>([]);
+  const [dailyTrend, setDailyTrend] = useState<PromotionDailyTrendRow[]>([]);
+  const [loadedFilters, setLoadedFilters] = useState<PromotionFilterMeta | null>(null);
   const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -434,7 +427,8 @@ export function PromotionsReport() {
   );
   const [hourlyPromoFilter, setHourlyPromoFilter] = useState<string>('ALL');
   const hourlyAbortRef = useRef<AbortController | null>(null);
-  const hydratedSecondaryRef = useRef<boolean>(false);
+  const loadedSecondaryKeyRef = useRef<string | null>(null);
+  const loadingPinnedBatchRef = useRef<boolean>(false);
 
   // Drill-down state (Items Used in Promo + per-plan cache for Pin-to-Compare Matrix)
   const [drilldownLoading, setDrilldownLoading] = useState<boolean>(false);
@@ -451,7 +445,7 @@ export function PromotionsReport() {
   >('all');
   const drilldownPanelRef = useRef<HTMLDivElement>(null);
 
-  // Persist session state
+  // Persist only lightweight filter selections & UI settings (never large result arrays)
   useEffect(() => {
     try {
       const payload: PromotionsSavedSession = {
@@ -460,9 +454,6 @@ export function PromotionsReport() {
         selectedCatalogPromos,
         dateFrom,
         dateTo,
-        rows,
-        dailyTrend,
-        loadedFilters,
         groupMode,
         selectedPromoItem,
         selectedStoreFilter,
@@ -492,9 +483,6 @@ export function PromotionsReport() {
     selectedCatalogPromos,
     dateFrom,
     dateTo,
-    rows,
-    dailyTrend,
-    loadedFilters,
     groupMode,
     selectedPromoItem,
     selectedStoreFilter,
@@ -788,19 +776,27 @@ export function PromotionsReport() {
     }
   }
 
-  // Hydrate YoY and Hourly cards once if loadedFilters was restored from sessionStorage
+  // Load YoY and Hourly cards only after /summary finishes AND only when Performance Analysis tab is active
   useEffect(() => {
-    if (!token || !loadedFilters || hydratedSecondaryRef.current) return;
-    hydratedSecondaryRef.current = true;
-    const restoredItems =
+    if (!token || !loadedFilters || activeTab !== 'analytics') return;
+    const activeItems =
       loadedFilters.itemNumbers ??
       (loadedFilters.itemNumber ? [loadedFilters.itemNumber] : []);
+    const scopeKey = JSON.stringify([
+      loadedFilters.locationName,
+      loadedFilters.locationNames ?? [],
+      loadedFilters.dateFrom,
+      loadedFilters.dateTo,
+      activeItems,
+    ]);
+    if (loadedSecondaryKeyRef.current === scopeKey) return;
+    loadedSecondaryKeyRef.current = scopeKey;
     void fetchYoYComparison({
       locationName: loadedFilters.locationName,
       locationNames: loadedFilters.locationNames,
       dateFrom: loadedFilters.dateFrom,
       dateTo: loadedFilters.dateTo,
-      itemNumbers: restoredItems,
+      itemNumbers: activeItems,
       yearsBack: yoyYearsBack,
     });
     void fetchHourlyProfile({
@@ -808,10 +804,10 @@ export function PromotionsReport() {
       locationNames: loadedFilters.locationNames,
       dateFrom: loadedFilters.dateFrom,
       dateTo: loadedFilters.dateTo,
-      itemNumbers: restoredItems,
+      itemNumbers: activeItems,
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [token, loadedFilters]);
+  }, [token, loadedFilters, activeTab]);
 
   function handleChangeYoYYearsBack(nextYears: YoYYearsBack) {
     setYoyYearsBack(nextYears);
@@ -976,7 +972,7 @@ export function PromotionsReport() {
     }
   }
 
-  // Generate Promotions Summary Report + parallel YoY & Hourly analytical cards
+  // Generate Promotions Summary Report FIRST; YoY & Hourly load after /summary completes when Performance Analysis tab is active
   async function handleGenerateReport() {
     if (stores.length === 0) {
       setError('Please wait for stores to load.');
@@ -991,6 +987,10 @@ export function PromotionsReport() {
       return;
     }
 
+    yoyAbortRef.current?.abort();
+    hourlyAbortRef.current?.abort();
+    loadedSecondaryKeyRef.current = null;
+
     setError(null);
     setLoading(true);
     setActiveDrilldown(null);
@@ -1000,29 +1000,17 @@ export function PromotionsReport() {
     setYoyPeriodMode('same-dates');
     setYoyCustomPeriods(buildShiftedPeriodSlices(dateFrom, dateTo, yoyYearsBack));
     setYoyDetectMessage(null);
-    hydratedSecondaryRef.current = true;
+    setYoyData(null);
+    setYoyError(null);
+    setYoyLoading(false);
+    setHourlyData(null);
+    setHourlyError(null);
+    setHourlyLoading(false);
 
     const requestLocationNames = [...selectedLocations];
     const requestLocationLabel = formatLocationsLabel(requestLocationNames);
     const filterItemNumbers = [...selectedCatalogPromos];
     const filterPromoNames = selectedCatalogPromoItems.map((p) => p.itemName);
-
-    // Kick off non-blocking parallel fetches for YoY & Hourly cards right away
-    void fetchYoYComparison({
-      locationName: requestLocationLabel,
-      locationNames: requestLocationNames,
-      dateFrom,
-      dateTo,
-      itemNumbers: filterItemNumbers,
-      yearsBack: yoyYearsBack,
-    });
-    void fetchHourlyProfile({
-      locationName: requestLocationLabel,
-      locationNames: requestLocationNames,
-      dateFrom,
-      dateTo,
-      itemNumbers: filterItemNumbers,
-    });
 
     try {
       const res = await fetch('/api/reports/promotions/summary', {
@@ -1539,16 +1527,22 @@ export function PromotionsReport() {
     setPinnedPromoIds([]);
   }
 
-  function handleLoadPinnedReceiptItems() {
-    for (const plan of pinnedPlans) {
-      if (!drilldownByPromo[plan.itemNumber] && !loadingPromoMap[plan.itemNumber]) {
-        void handleInspectPromoDetails({
-          itemNumber: plan.itemNumber,
-          itemName: plan.itemName,
-          preserveScroll: true,
-          cacheOnly: true,
-        });
+  async function handleLoadPinnedReceiptItems() {
+    if (loadingPinnedBatchRef.current) return;
+    loadingPinnedBatchRef.current = true;
+    try {
+      for (const plan of pinnedPlans) {
+        if (!drilldownByPromo[plan.itemNumber] && !loadingPromoMap[plan.itemNumber]) {
+          await handleInspectPromoDetails({
+            itemNumber: plan.itemNumber,
+            itemName: plan.itemName,
+            preserveScroll: true,
+            cacheOnly: true,
+          });
+        }
       }
+    } finally {
+      loadingPinnedBatchRef.current = false;
     }
   }
 
@@ -2009,12 +2003,20 @@ export function PromotionsReport() {
             <div className="col-6 col-xl-3">
               <div className="menuitem-kpi-card h-100">
                 <div className="d-flex align-items-center justify-content-between">
-                  <span className="menuitem-kpi-label">Total Promo Qty &amp; Checks</span>
+                  <span
+                    className="menuitem-kpi-label"
+                    title="Promo Check Appearances are summed per promo SKU; receipts containing multiple promotion SKUs are counted once per SKU."
+                  >
+                    Total Promo Qty &amp; Check Appearances
+                  </span>
                   <ShoppingBag size={16} className="menuitem-kpi-icon" />
                 </div>
                 <div className="menuitem-kpi-value">{formatQty(visibleTotals.qty)}</div>
-                <div className="menuitem-kpi-subtext">
-                  {visibleTotals.checkCount.toLocaleString('en-PH')} guest check(s) •{' '}
+                <div
+                  className="menuitem-kpi-subtext"
+                  title="Summed per promo SKU; receipts with multiple promo items are counted once per SKU."
+                >
+                  {visibleTotals.checkCount.toLocaleString('en-PH')} promo check appearance(s) •{' '}
                   {visibleTotals.checkCount > 0
                     ? (visibleTotals.qty / visibleTotals.checkCount).toFixed(2)
                     : '0.00'}{' '}
@@ -2095,8 +2097,12 @@ export function PromotionsReport() {
                         : sortedFilteredRows.length}
                     </strong>
                   </span>
-                  <span className="menuitem-meta-pill">
-                    Checks: <strong>{visibleTotals.checkCount.toLocaleString('en-PH')}</strong>
+                  <span
+                    className="menuitem-meta-pill"
+                    title="Summed per promo SKU; receipts containing multiple promotion SKUs are counted once per SKU."
+                  >
+                    Promo Check Appearances:{' '}
+                    <strong>{visibleTotals.checkCount.toLocaleString('en-PH')}</strong>
                   </span>
                 </div>
 
@@ -2256,253 +2262,23 @@ export function PromotionsReport() {
                   )}
                 </div>
 
-                <div className="table-responsive rof-grid-scroll-container menuitem-pivot-scroll-container">
-                  {groupMode === 'store-item' ? (
-                    <table className="table align-middle mb-0 bom-data-table menuitem-summary-table">
-                      <thead>
-                        <tr>
-                          <SortableHeaderCell
-                            label="LOCATION NAME"
-                            field="locationName"
-                            activeField={storeItemSort.field}
-                            direction={storeItemSort.dir}
-                            onSort={handleStoreItemSort}
-                            style={{ width: '155px' }}
-                          />
-                          <SortableHeaderCell
-                            label="ITEM NUMBER"
-                            field="itemNumber"
-                            activeField={storeItemSort.field}
-                            direction={storeItemSort.dir}
-                            onSort={handleStoreItemSort}
-                            style={{ width: '120px' }}
-                          />
-                          <SortableHeaderCell
-                            label="PROMOTION ITEM NAME"
-                            field="itemName"
-                            activeField={storeItemSort.field}
-                            direction={storeItemSort.dir}
-                            onSort={handleStoreItemSort}
-                          />
-                          <SortableHeaderCell
-                            label="GUEST CHECKS"
-                            field="checkCount"
-                            activeField={storeItemSort.field}
-                            direction={storeItemSort.dir}
-                            onSort={handleStoreItemSort}
-                            align="end"
-                            style={{ width: '125px' }}
-                          />
-                          <SortableHeaderCell
-                            label="QTY SOLD"
-                            field="qty"
-                            activeField={storeItemSort.field}
-                            direction={storeItemSort.dir}
-                            onSort={handleStoreItemSort}
-                            align="end"
-                            style={{ width: '115px' }}
-                          />
-                          <SortableHeaderCell
-                            label="AVG UNIT VALUE"
-                            field="avgPrice"
-                            activeField={storeItemSort.field}
-                            direction={storeItemSort.dir}
-                            onSort={handleStoreItemSort}
-                            align="end"
-                            style={{ width: '135px' }}
-                          />
-                          <SortableHeaderCell
-                            label="TOTAL AMOUNT (AMT)"
-                            field="amt"
-                            activeField={storeItemSort.field}
-                            direction={storeItemSort.dir}
-                            onSort={handleStoreItemSort}
-                            align="end"
-                            style={{ width: '160px' }}
-                          />
-                          <SortableHeaderCell
-                            label="% SHARE"
-                            field="share"
-                            activeField={storeItemSort.field}
-                            direction={storeItemSort.dir}
-                            onSort={handleStoreItemSort}
-                            align="end"
-                            style={{ width: '125px' }}
-                          />
-                          <th className="text-center" style={{ width: '195px' }}>
-                            PROMO DETAILS
-                          </th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {sortedFilteredRows.length === 0 ? (
-                          <tr>
-                            <td colSpan={9} className="text-center py-5 menuitem-empty-state">
-                              No Promotion records found for the selected store, promotion, and date range.
-                            </td>
-                          </tr>
-                        ) : (
-                          <>
-                            {sortedFilteredRows.map((row, idx) => {
-                              const sharePct =
-                                visibleTotals.amt > 0
-                                  ? (row.amt / visibleTotals.amt) * 100
-                                  : 0;
-                              const avgUnitVal = row.qty > 0 ? row.amt / row.qty : 0;
-                              const isSelectedDrill =
-                                activeDrilldown?.promo.itemNumber === row.itemNumber &&
-                                activeDrilldown?.promo.locationName === row.locationName;
-                              const isPinned = pinnedPromoIds.includes(row.itemNumber);
-
-                              return (
-                                <tr
-                                  key={`${row.locationName}-${row.itemNumber}-${idx}`}
-                                  className={isSelectedDrill ? 'table-active' : ''}
-                                >
-                                  <td className="fw-semibold bom-charcoal-text text-nowrap">
-                                    <span className="rof-mod-badge">{row.locationName}</span>
-                                  </td>
-                                  <td className="menuitem-code-cell text-nowrap">
-                                    <span className="menuitem-code-badge">{row.itemNumber}</span>
-                                  </td>
-                                  <td className="menuitem-name-cell fw-semibold">
-                                    {row.itemName}
-                                  </td>
-                                  <td
-                                    className={`num-cell ${
-                                      row.checkCount === 0
-                                        ? 'menuitem-cell-zero'
-                                        : 'menuitem-cell-active'
-                                    }`}
-                                  >
-                                    {row.checkCount.toLocaleString('en-PH')}
-                                  </td>
-                                  <td
-                                    className={`num-cell ${
-                                      isZeroValue(row.qty) ? 'menuitem-cell-zero' : 'fw-semibold'
-                                    }`}
-                                  >
-                                    {formatQty(row.qty)}
-                                  </td>
-                                  <td
-                                    className={`num-cell ${
-                                      isZeroValue(avgUnitVal)
-                                        ? 'menuitem-cell-zero'
-                                        : 'menuitem-secondary-cell fw-semibold'
-                                    }`}
-                                  >
-                                    ₱{formatMoney(avgUnitVal)}
-                                  </td>
-                                  <td
-                                    className={`num-cell ${
-                                      isZeroValue(row.amt)
-                                        ? 'menuitem-cell-zero'
-                                        : 'fw-bold bom-charcoal-text'
-                                    }`}
-                                  >
-                                    ₱{formatMoney(row.amt)}
-                                  </td>
-                                  <td className="num-cell">
-                                    <div className="promo-inline-share-wrap">
-                                      <span className="menuitem-secondary-cell fw-semibold">
-                                        {sharePct.toFixed(2)}%
-                                      </span>
-                                      <div className="promo-inline-share-track" aria-hidden="true">
-                                        <div
-                                          className="promo-inline-share-fill"
-                                          style={{
-                                            width: `${Math.min(
-                                              100,
-                                              Math.max(sharePct, sharePct > 0 ? 3 : 0)
-                                            )}%`,
-                                          }}
-                                        />
-                                      </div>
-                                    </div>
-                                  </td>
-                                  <td className="text-center">
-                                    <div className="d-inline-flex align-items-center gap-1">
-                                      <button
-                                        type="button"
-                                        className={`promo-pin-btn ${isPinned ? 'active' : ''}`}
-                                        onClick={() => togglePinPromo(row.itemNumber)}
-                                        title={
-                                          isPinned
-                                            ? 'Unpin from Compare Matrix'
-                                            : 'Pin promotion to Compare Matrix'
-                                        }
-                                      >
-                                        {isPinned ? <PinOff size={12} /> : <Pin size={12} />}
-                                        <span>{isPinned ? 'Pinned' : 'Pin'}</span>
-                                      </button>
-                                      <button
-                                        type="button"
-                                        className={`btn btn-sm d-inline-flex align-items-center gap-1 px-2 py-1 ${
-                                          isSelectedDrill
-                                            ? 'btn-primary'
-                                            : 'btn-outline-secondary'
-                                        }`}
-                                        onClick={() =>
-                                          handleInspectPromoDetails({
-                                            itemNumber: row.itemNumber,
-                                            itemName: row.itemName,
-                                            locationName: row.locationName,
-                                          })
-                                        }
-                                        disabled={drilldownLoading}
-                                      >
-                                        <Eye size={13} />
-                                        <span>Items Used</span>
-                                      </button>
-                                    </div>
-                                  </td>
-                                </tr>
-                              );
-                            })}
-
-                            {/* Sticky TOTAL Footer Row */}
-                            <tr className="rof-total-row fw-bold">
-                              <td className="bom-charcoal-text">TOTAL</td>
-                              <td className="menuitem-footer-count">
-                                {sortedFilteredRows.length} Row(s)
-                              </td>
-                              <td>{visibleTotals.promoCount} Unique Promotion(s)</td>
-                              <td className="num-cell bom-charcoal-text">
-                                {visibleTotals.checkCount.toLocaleString('en-PH')}
-                              </td>
-                              <td className="num-cell bom-charcoal-text">
-                                {formatQty(visibleTotals.qty)}
-                              </td>
-                              <td className="num-cell bom-charcoal-text">
-                                ₱
-                                {formatMoney(
-                                  visibleTotals.qty > 0
-                                    ? visibleTotals.amt / visibleTotals.qty
-                                    : 0
-                                )}
-                              </td>
-                              <td className="num-cell bom-charcoal-text">
-                                ₱{formatMoney(visibleTotals.amt)}
-                              </td>
-                              <td className="num-cell bom-charcoal-text">
-                                <div className="promo-inline-share-wrap">
-                                  <span>100.00%</span>
-                                  <div className="promo-inline-share-track" aria-hidden="true">
-                                    <div
-                                      className="promo-inline-share-fill"
-                                      style={{ width: '100%' }}
-                                    />
-                                  </div>
-                                </div>
-                              </td>
-                              <td></td>
-                            </tr>
-                          </>
-                        )}
-                      </tbody>
-                    </table>
-                  ) : (
-                    /* Consolidated by Promotion Table */
+                {groupMode === 'store-item' ? (
+                  <PromoStoreItemTable
+                    rows={sortedFilteredRows}
+                    visibleTotals={visibleTotals}
+                    sort={storeItemSort}
+                    onSort={handleStoreItemSort}
+                    activeDrilldown={activeDrilldown}
+                    pinnedPromoIds={pinnedPromoIds}
+                    drilldownLoading={drilldownLoading}
+                    onTogglePin={togglePinPromo}
+                    onInspectPromo={(itemNumber, itemName, locationName) =>
+                      handleInspectPromoDetails({ itemNumber, itemName, locationName })
+                    }
+                  />
+                ) : (
+                  <div className="table-responsive rof-grid-scroll-container menuitem-pivot-scroll-container">
+                    {/* Consolidated by Promotion Table */}
                     <table className="table align-middle mb-0 bom-data-table menuitem-summary-table">
                       <thead>
                         <tr>
@@ -2700,7 +2476,10 @@ export function PromotionsReport() {
                               <td className="text-center">
                                 {visibleTotals.storeCount} store(s)
                               </td>
-                              <td className="num-cell bom-charcoal-text">
+                              <td
+                                className="num-cell bom-charcoal-text"
+                                title="Promo Check Appearances — summed per promo SKU (receipts with multiple promos count once per SKU)."
+                              >
                                 {visibleTotals.checkCount.toLocaleString('en-PH')}
                               </td>
                               <td className="num-cell bom-charcoal-text">
@@ -2734,8 +2513,8 @@ export function PromotionsReport() {
                         )}
                       </tbody>
                     </table>
-                  )}
-                </div>
+                  </div>
+                )}
               </div>
             </>
           )}
@@ -3991,6 +3770,14 @@ export function PromotionsReport() {
                             ? 'All Stores'
                             : loadedFilters.locationName}
                         </span>
+                        {(selectedStoreFilter || selectedPromoItem) && (
+                          <span
+                            className="badge bg-warning-subtle text-warning-emphasis border border-warning-subtle"
+                            title="Daily/monthly trend reflects the full loaded query scope and is not narrowed by the active single-store or single-promo sub-filter."
+                          >
+                            Full Loaded Scope
+                          </span>
+                        )}
 
                         <div
                           className="menuitem-info-trigger-wrap"
@@ -6012,6 +5799,336 @@ function SortableHeaderCell<T extends string>({
         )}
       </button>
     </th>
+  );
+}
+
+const STORE_ITEM_PAGE_SIZE = 100;
+
+/**
+ * Paginated Store & Promotion Monitoring Table (100 rows/page) so large ALL STORES
+ * datasets stay responsive instead of mounting thousands of <tr> DOM nodes at once.
+ */
+function PromoStoreItemTable({
+  rows,
+  visibleTotals,
+  sort,
+  onSort,
+  activeDrilldown,
+  pinnedPromoIds,
+  drilldownLoading,
+  onTogglePin,
+  onInspectPromo,
+}: {
+  rows: PromotionSummaryRow[];
+  visibleTotals: {
+    qty: number;
+    amt: number;
+    checkCount: number;
+    promoCount: number;
+  };
+  sort: { field: StoreItemSortField; dir: TableSortDirection };
+  onSort: (field: StoreItemSortField) => void;
+  activeDrilldown: PromotionCheckDetailsResponse | null;
+  pinnedPromoIds: string[];
+  drilldownLoading: boolean;
+  onTogglePin: (itemNumber: string) => void;
+  onInspectPromo: (itemNumber: string, itemName: string, locationName: string) => void;
+}) {
+  const [page, setPage] = useState<number>(1);
+
+  useEffect(() => {
+    setPage(1);
+  }, [rows]);
+
+  const totalPages = Math.max(1, Math.ceil(rows.length / STORE_ITEM_PAGE_SIZE));
+  const safePage = Math.min(page, totalPages);
+  const startIdx = (safePage - 1) * STORE_ITEM_PAGE_SIZE;
+  const pageRows = useMemo(
+    () => rows.slice(startIdx, startIdx + STORE_ITEM_PAGE_SIZE),
+    [rows, startIdx]
+  );
+
+  return (
+    <>
+      <div className="table-responsive rof-grid-scroll-container menuitem-pivot-scroll-container">
+        <table className="table align-middle mb-0 bom-data-table menuitem-summary-table">
+          <thead>
+            <tr>
+              <SortableHeaderCell
+                label="LOCATION NAME"
+                field="locationName"
+                activeField={sort.field}
+                direction={sort.dir}
+                onSort={onSort}
+                style={{ width: '155px' }}
+              />
+              <SortableHeaderCell
+                label="ITEM NUMBER"
+                field="itemNumber"
+                activeField={sort.field}
+                direction={sort.dir}
+                onSort={onSort}
+                style={{ width: '120px' }}
+              />
+              <SortableHeaderCell
+                label="PROMOTION ITEM NAME"
+                field="itemName"
+                activeField={sort.field}
+                direction={sort.dir}
+                onSort={onSort}
+              />
+              <SortableHeaderCell
+                label="GUEST CHECKS"
+                field="checkCount"
+                activeField={sort.field}
+                direction={sort.dir}
+                onSort={onSort}
+                align="end"
+                style={{ width: '125px' }}
+              />
+              <SortableHeaderCell
+                label="QTY SOLD"
+                field="qty"
+                activeField={sort.field}
+                direction={sort.dir}
+                onSort={onSort}
+                align="end"
+                style={{ width: '115px' }}
+              />
+              <SortableHeaderCell
+                label="AVG UNIT VALUE"
+                field="avgPrice"
+                activeField={sort.field}
+                direction={sort.dir}
+                onSort={onSort}
+                align="end"
+                style={{ width: '135px' }}
+              />
+              <SortableHeaderCell
+                label="TOTAL AMOUNT (AMT)"
+                field="amt"
+                activeField={sort.field}
+                direction={sort.dir}
+                onSort={onSort}
+                align="end"
+                style={{ width: '160px' }}
+              />
+              <SortableHeaderCell
+                label="% SHARE"
+                field="share"
+                activeField={sort.field}
+                direction={sort.dir}
+                onSort={onSort}
+                align="end"
+                style={{ width: '125px' }}
+              />
+              <th className="text-center" style={{ width: '195px' }}>
+                PROMO DETAILS
+              </th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.length === 0 ? (
+              <tr>
+                <td colSpan={9} className="text-center py-5 menuitem-empty-state">
+                  No Promotion records found for the selected store, promotion, and date range.
+                </td>
+              </tr>
+            ) : (
+              <>
+                {pageRows.map((row, idx) => {
+                  const sharePct =
+                    visibleTotals.amt > 0 ? (row.amt / visibleTotals.amt) * 100 : 0;
+                  const avgUnitVal = row.qty > 0 ? row.amt / row.qty : 0;
+                  const isSelectedDrill =
+                    activeDrilldown?.promo.itemNumber === row.itemNumber &&
+                    activeDrilldown?.promo.locationName === row.locationName;
+                  const isPinned = pinnedPromoIds.includes(row.itemNumber);
+
+                  return (
+                    <tr
+                      key={`${row.locationName}-${row.itemNumber}-${startIdx + idx}`}
+                      className={isSelectedDrill ? 'table-active' : ''}
+                    >
+                      <td className="fw-semibold bom-charcoal-text text-nowrap">
+                        <span className="rof-mod-badge">{row.locationName}</span>
+                      </td>
+                      <td className="menuitem-code-cell text-nowrap">
+                        <span className="menuitem-code-badge">{row.itemNumber}</span>
+                      </td>
+                      <td className="menuitem-name-cell fw-semibold">{row.itemName}</td>
+                      <td
+                        className={`num-cell ${
+                          row.checkCount === 0
+                            ? 'menuitem-cell-zero'
+                            : 'menuitem-cell-active'
+                        }`}
+                      >
+                        {row.checkCount.toLocaleString('en-PH')}
+                      </td>
+                      <td
+                        className={`num-cell ${
+                          isZeroValue(row.qty) ? 'menuitem-cell-zero' : 'fw-semibold'
+                        }`}
+                      >
+                        {formatQty(row.qty)}
+                      </td>
+                      <td
+                        className={`num-cell ${
+                          isZeroValue(avgUnitVal)
+                            ? 'menuitem-cell-zero'
+                            : 'menuitem-secondary-cell fw-semibold'
+                        }`}
+                      >
+                        ₱{formatMoney(avgUnitVal)}
+                      </td>
+                      <td
+                        className={`num-cell ${
+                          isZeroValue(row.amt)
+                            ? 'menuitem-cell-zero'
+                            : 'fw-bold bom-charcoal-text'
+                        }`}
+                      >
+                        ₱{formatMoney(row.amt)}
+                      </td>
+                      <td className="num-cell">
+                        <div className="promo-inline-share-wrap">
+                          <span className="menuitem-secondary-cell fw-semibold">
+                            {sharePct.toFixed(2)}%
+                          </span>
+                          <div className="promo-inline-share-track" aria-hidden="true">
+                            <div
+                              className="promo-inline-share-fill"
+                              style={{
+                                width: `${Math.min(
+                                  100,
+                                  Math.max(sharePct, sharePct > 0 ? 3 : 0)
+                                )}%`,
+                              }}
+                            />
+                          </div>
+                        </div>
+                      </td>
+                      <td className="text-center">
+                        <div className="d-inline-flex align-items-center gap-1">
+                          <button
+                            type="button"
+                            className={`promo-pin-btn ${isPinned ? 'active' : ''}`}
+                            onClick={() => onTogglePin(row.itemNumber)}
+                            title={
+                              isPinned
+                                ? 'Unpin from Compare Matrix'
+                                : 'Pin promotion to Compare Matrix'
+                            }
+                          >
+                            {isPinned ? <PinOff size={12} /> : <Pin size={12} />}
+                            <span>{isPinned ? 'Pinned' : 'Pin'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            className={`btn btn-sm d-inline-flex align-items-center gap-1 px-2 py-1 ${
+                              isSelectedDrill
+                                ? 'btn-primary'
+                                : 'btn-outline-secondary'
+                            }`}
+                            onClick={() =>
+                              onInspectPromo(row.itemNumber, row.itemName, row.locationName)
+                            }
+                            disabled={drilldownLoading}
+                          >
+                            <Eye size={13} />
+                            <span>Items Used</span>
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+
+                {/* Sticky TOTAL Footer Row (reflects all filtered rows across all pages) */}
+                <tr className="rof-total-row fw-bold">
+                  <td className="bom-charcoal-text">TOTAL</td>
+                  <td className="menuitem-footer-count">{rows.length.toLocaleString('en-PH')} Row(s)</td>
+                  <td>{visibleTotals.promoCount} Unique Promotion(s)</td>
+                  <td
+                    className="num-cell bom-charcoal-text"
+                    title="Promo Check Appearances — summed per promo SKU (receipts with multiple promos count once per SKU)."
+                  >
+                    {visibleTotals.checkCount.toLocaleString('en-PH')}
+                  </td>
+                  <td className="num-cell bom-charcoal-text">{formatQty(visibleTotals.qty)}</td>
+                  <td className="num-cell bom-charcoal-text">
+                    ₱
+                    {formatMoney(
+                      visibleTotals.qty > 0 ? visibleTotals.amt / visibleTotals.qty : 0
+                    )}
+                  </td>
+                  <td className="num-cell bom-charcoal-text">₱{formatMoney(visibleTotals.amt)}</td>
+                  <td className="num-cell bom-charcoal-text">
+                    <div className="promo-inline-share-wrap">
+                      <span>100.00%</span>
+                      <div className="promo-inline-share-track" aria-hidden="true">
+                        <div className="promo-inline-share-fill" style={{ width: '100%' }} />
+                      </div>
+                    </div>
+                  </td>
+                  <td></td>
+                </tr>
+              </>
+            )}
+          </tbody>
+        </table>
+      </div>
+
+      {rows.length > STORE_ITEM_PAGE_SIZE && (
+        <div className="px-3 py-2 border-top d-flex flex-wrap align-items-center justify-content-between gap-2 small">
+          <span className="menuitem-chart-subtext">
+            Showing <strong>{(startIdx + 1).toLocaleString('en-PH')}</strong>–
+            <strong>
+              {Math.min(startIdx + STORE_ITEM_PAGE_SIZE, rows.length).toLocaleString('en-PH')}
+            </strong>{' '}
+            of <strong>{rows.length.toLocaleString('en-PH')}</strong> row(s)
+          </span>
+          <div className="btn-group btn-group-sm" role="group" aria-label="Table pagination">
+            <button
+              type="button"
+              className="btn menuitem-seg-btn"
+              onClick={() => setPage(1)}
+              disabled={safePage <= 1}
+            >
+              First
+            </button>
+            <button
+              type="button"
+              className="btn menuitem-seg-btn"
+              onClick={() => setPage((p) => Math.max(1, p - 1))}
+              disabled={safePage <= 1}
+            >
+              Prev
+            </button>
+            <span className="btn menuitem-seg-btn disabled text-nowrap">
+              Page {safePage} / {totalPages}
+            </span>
+            <button
+              type="button"
+              className="btn menuitem-seg-btn"
+              onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+              disabled={safePage >= totalPages}
+            >
+              Next
+            </button>
+            <button
+              type="button"
+              className="btn menuitem-seg-btn"
+              onClick={() => setPage(totalPages)}
+              disabled={safePage >= totalPages}
+            >
+              Last
+            </button>
+          </div>
+        </div>
+      )}
+    </>
   );
 }
 

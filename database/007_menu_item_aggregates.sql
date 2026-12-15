@@ -120,7 +120,7 @@ BEGIN
 END
 GO
 
-CREATE PROCEDURE dbo.usp_Load_agg_daily_menuitem
+ALTER PROCEDURE dbo.usp_Load_agg_daily_menuitem
   @DateFrom DATE,
   @DateTo   DATE
 AS
@@ -361,7 +361,7 @@ BEGIN
 END
 GO
 
-CREATE PROCEDURE dbo.usp_Backfill_agg_daily_menuitem
+ALTER PROCEDURE dbo.usp_Backfill_agg_daily_menuitem
   @DateFrom  DATE,
   @DateTo    DATE,
   @ChunkDays INT = 7

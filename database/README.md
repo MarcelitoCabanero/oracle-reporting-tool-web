@@ -29,3 +29,7 @@ Execute in order against `OracleDB`:
 ## Promotion Shared / Generic SKU Tags
 
 7. `009_create_promo_sku_tags.sql` — Creates `dbo.tbl_promo_sku_tags` for flagging generic POS promo item numbers (e.g., `9711078`, `9711079`, `9811107`) reused across multiple campaigns, with searchable `CampaignAliases` and guidance `Notes` managed under Administration -> Promo SKU Tags.
+
+## Manpower Budget (Shared Web & Desktop Schema)
+
+8. `010_create_manpower_budget_schema.sql` — Idempotent creation and baseline seed script for the Manpower Budget tables (`dbo.manpower_positions`, `dbo.manpower_wage_tiers`, `dbo.manpower_rate_versions`, `dbo.manpower_rate_lines`, `dbo.manpower_store_config`, `dbo.manpower_store_rate_overrides`, `dbo.manpower_plantilla`, `dbo.manpower_daily_budget`, `dbo.manpower_daily_remarks`, `dbo.manpower_month_locks`) and shared stored procedures (`dbo.usp_GetManpowerEffectiveRates`, `dbo.usp_GetManpowerDailyBudget`, `dbo.usp_SaveManpowerDailyMonth`, `dbo.usp_GetManpowerOverview`) used by both `oracle-reporting-tool-web` and `oracle-reporting-tool-desktop`. Reads actual POS Net Sales strictly from `dbo.agg_daily_revenuecenter`.

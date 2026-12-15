@@ -3,6 +3,7 @@ import {
   Activity,
   Banknote,
   Calculator,
+  ClipboardCheck,
   Clock,
   Database,
   FileText,
@@ -17,6 +18,7 @@ import {
   Tag,
   Target,
   TrendingUp,
+  Users,
 } from 'lucide-react';
 import type { Page } from '../components/navigation/Sidebar';
 import { hasModuleAccess, useAuth } from '../features/auth/AuthContext';
@@ -333,6 +335,17 @@ export function DashboardPage({ onNavigate }: DashboardPageProps) {
                   </div>
                 )}
 
+                {hasModuleAccess(user, 'manpower-budget') && (
+                  <div className="col-12 col-md-6">
+                    <QuickAction
+                      icon={<Users size={19} className="text-secondary" />}
+                      title="Manpower Budget"
+                      description="Rate cards, store plantilla & daily man-hours CS%"
+                      onClick={() => onNavigate('manpower-budget')}
+                    />
+                  </div>
+                )}
+
                 {hasModuleAccess(user, 'menu-item') && (
                   <div className="col-12 col-md-6">
                     <QuickAction
@@ -362,6 +375,17 @@ export function DashboardPage({ onNavigate }: DashboardPageProps) {
                       title="Quarterly Sales Target"
                       description="Suggest targets, category qty & YoY analytics"
                       onClick={() => onNavigate('sales-target')}
+                    />
+                  </div>
+                )}
+
+                {hasModuleAccess(user, 'viber-sales') && (
+                  <div className="col-12 col-md-6">
+                    <QuickAction
+                      icon={<ClipboardCheck size={19} style={{ color: 'var(--brand-orange)' }} />}
+                      title="Viber Sales (EOD)"
+                      description="Review, verify & lock store EOD submissions"
+                      onClick={() => onNavigate('viber-sales')}
                     />
                   </div>
                 )}

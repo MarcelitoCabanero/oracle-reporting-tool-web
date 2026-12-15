@@ -6,6 +6,7 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ClipboardCheck,
   Clock3,
   FileBarChart,
   LayoutDashboard,
@@ -19,6 +20,7 @@ import {
   Tag,
   Tags,
   Target,
+  Users,
   WalletCards,
 } from 'lucide-react';
 import logo from '../../assets/jco-logo.png';
@@ -34,9 +36,11 @@ export type Page =
   | 'menu-item'
   | 'promotions'
   | 'sales-target'
+  | 'viber-sales'
   | 'tender-listing'
   | 'rof'
   | 'deposit'
+  | 'manpower-budget'
   | 'announcements'
   | 'user-management'
   | 'promo-sku-tags';
@@ -166,9 +170,10 @@ export function Sidebar({
   const isAdmin = user?.access === 'admin';
 
   const showDashboardSection = canSee('dashboard') || canSee('finance-insight');
-  const showReportsSection = canSee('bom') || canSee('system-sales') || canSee('sales-target');
+  const showReportsSection =
+    canSee('bom') || canSee('system-sales') || canSee('sales-target') || canSee('viber-sales');
   const showMarketingSection = canSee('promotions') || canSee('menu-item');
-  const showFinanceSection = canSee('rof') || canSee('deposit');
+  const showFinanceSection = canSee('rof') || canSee('deposit') || canSee('manpower-budget');
   const showCommunicationsSection = canSee('announcements');
 
   return (
@@ -218,6 +223,9 @@ export function Sidebar({
             {canSee('sales-target') && (
               <NavItem label="Sales Target" page="sales-target" icon={<Target size={18} />} activePage={activePage} collapsed={collapsed} onNavigate={onNavigate} />
             )}
+            {canSee('viber-sales') && (
+              <NavItem label="Viber Sales" page="viber-sales" icon={<ClipboardCheck size={18} />} activePage={activePage} collapsed={collapsed} onNavigate={onNavigate} />
+            )}
           </SidebarSection>
         )}
 
@@ -245,6 +253,16 @@ export function Sidebar({
                 activePage={activePage}
                 collapsed={collapsed}
                 badgeCount={depositPendingBadge}
+                onNavigate={onNavigate}
+              />
+            )}
+            {canSee('manpower-budget') && (
+              <NavItem
+                label="Manpower Budget"
+                page="manpower-budget"
+                icon={<Users size={18} />}
+                activePage={activePage}
+                collapsed={collapsed}
                 onNavigate={onNavigate}
               />
             )}

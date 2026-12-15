@@ -14,10 +14,12 @@ export type ModuleKey =
   | 'bom'
   | 'system-sales'
   | 'sales-target'
+  | 'viber-sales'
   | 'promotions'
   | 'menu-item'
   | 'rof'
   | 'deposit'
+  | 'manpower-budget'
   | 'announcements';
 
 export const ALL_MODULE_KEYS: readonly ModuleKey[] = [
@@ -26,10 +28,12 @@ export const ALL_MODULE_KEYS: readonly ModuleKey[] = [
   'bom',
   'system-sales',
   'sales-target',
+  'viber-sales',
   'promotions',
   'menu-item',
   'rof',
   'deposit',
+  'manpower-budget',
   'announcements',
 ] as const;
 
@@ -102,6 +106,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       sessionStorage.removeItem('oracle-session-menuitem');
       sessionStorage.removeItem('oracle-session-system-sales');
       sessionStorage.removeItem('oracle-session-void-summary');
+      sessionStorage.removeItem('oracle-session-viber-sales');
     }
     setToken(null);
     setUser(null);

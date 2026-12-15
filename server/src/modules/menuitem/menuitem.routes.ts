@@ -8,6 +8,13 @@ import {
   resolveLocationSelection,
   type ResolvedLocationFilter,
 } from '../auth/storeScope.js';
+import {
+  ISO_DATE_RE,
+  checkRawAllStoresGuardrail,
+  formatDateOnly,
+  getAggMenuItemCoverage,
+  resolveQueryPlan,
+} from './aggMenuItem.js';
 
 export const menuItemRouter = Router();
 
@@ -15,10 +22,6 @@ export const menuItemRouter = Router();
 menuItemRouter.use(requireAuth);
 menuItemRouter.use(enforceStoreScope);
 
-const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
-const MAX_RAW_ALL_STORES_DAYS = 31;
-const MAX_HYBRID_TRAILING_DAYS = 7;
-const COVERAGE_CACHE_TTL_MS = 60_000;
 const CATEGORY_MAP_CACHE_TTL_MS = 300_000;
 
 interface SalesTargetCategoryDef {
@@ -98,20 +101,6 @@ const DEFAULT_SALES_TARGET_RULES: SalesTargetCategoryRule[] = [
 
 let cachedCategoryMap: CategoryMapCache | null = null;
 
-type DataSourceMode = 'aggregate' | 'hybrid' | 'raw';
-
-interface CoverageWindow {
-  minDate: string;
-  maxDate: string;
-}
-
-interface AggCoverageCache {
-  checkedAt: number;
-  daily: CoverageWindow | null;
-  hourly: CoverageWindow | null;
-  foc: CoverageWindow | null;
-}
-
 interface DtsDetailsMeta {
   majorCol: string | null;
   familyCol: string | null;
@@ -185,41 +174,9 @@ interface HourlyBucket {
   netSales: number;
 }
 
-interface QueryPlan {
-  mode: DataSourceMode;
-  aggFrom?: string;
-  aggTo?: string;
-  rawFrom?: string;
-  rawTo?: string;
-}
-
 const STANDARD_SALES_TYPE_ORDER = ['NORMAL', 'DEL-FP', 'DEL-GRB', 'FOC'];
 
 let cachedDtsMeta: DtsDetailsMeta | null = null;
-let cachedCoverage: AggCoverageCache | null = null;
-
-function formatDateOnly(value: unknown): string {
-  if (value instanceof Date) {
-    const year = value.getUTCFullYear();
-    const month = String(value.getUTCMonth() + 1).padStart(2, '0');
-    const day = String(value.getUTCDate()).padStart(2, '0');
-    return `${year}-${month}-${day}`;
-  }
-  const str = String(value ?? '').trim();
-  return str.includes('T') ? (str.split('T')[0] ?? str) : str;
-}
-
-function daysBetweenIso(from: string, to: string): number {
-  const fromMs = new Date(`${from}T00:00:00Z`).getTime();
-  const toMs = new Date(`${to}T00:00:00Z`).getTime();
-  return Math.round((toMs - fromMs) / 86_400_000);
-}
-
-function addDaysIso(isoDate: string, deltaDays: number): string {
-  const d = new Date(`${isoDate}T00:00:00Z`);
-  d.setUTCDate(d.getUTCDate() + deltaDays);
-  return d.toISOString().slice(0, 10);
-}
 
 function sortSalesTypes(types: string[]): string[] {
   return [...types].sort((a, b) => {
@@ -287,122 +244,6 @@ async function resolveDtsDetailsMeta(pool: sql.ConnectionPool): Promise<DtsDetai
       hasTransDatetime: true,
     };
   }
-}
-
-async function getAggMenuItemCoverage(
-  pool: sql.ConnectionPool
-): Promise<{
-  daily: CoverageWindow | null;
-  hourly: CoverageWindow | null;
-  foc: CoverageWindow | null;
-}> {
-  const now = Date.now();
-  if (cachedCoverage && now - cachedCoverage.checkedAt < COVERAGE_CACHE_TTL_MS) {
-    return {
-      daily: cachedCoverage.daily,
-      hourly: cachedCoverage.hourly,
-      foc: cachedCoverage.foc,
-    };
-  }
-
-  const probeTable = async (tableName: string): Promise<CoverageWindow | null> => {
-    try {
-      const res = await pool.request().query(`
-        IF OBJECT_ID('dbo.${tableName}', 'U') IS NOT NULL
-          SELECT MIN(businessdate) AS minDate, MAX(businessdate) AS maxDate
-          FROM dbo.${tableName};
-        ELSE
-          SELECT CAST(NULL AS DATE) AS minDate, CAST(NULL AS DATE) AS maxDate;
-      `);
-      const row = res.recordset[0];
-      if (!row?.minDate || !row?.maxDate) return null;
-      return {
-        minDate: formatDateOnly(row.minDate),
-        maxDate: formatDateOnly(row.maxDate),
-      };
-    } catch {
-      return null;
-    }
-  };
-
-  const probeDailyFocSupport = async (
-    dailyCoverage: CoverageWindow | null
-  ): Promise<CoverageWindow | null> => {
-    if (!dailyCoverage) return null;
-    try {
-      const res = await pool.request().query(`
-        IF COL_LENGTH('dbo.agg_daily_menuitem', 'ordertypename') IS NOT NULL
-          SELECT CASE WHEN EXISTS (
-            SELECT 1 FROM dbo.agg_daily_menuitem WHERE ordertypename <> ''
-          ) THEN 1 ELSE 0 END AS hasOrderTypes;
-        ELSE
-          SELECT 0 AS hasOrderTypes;
-      `);
-      return res.recordset[0]?.hasOrderTypes === 1 ? dailyCoverage : null;
-    } catch {
-      return null;
-    }
-  };
-
-  const [daily, hourly] = await Promise.all([
-    probeTable('agg_daily_menuitem'),
-    probeTable('agg_hourly_menuitem'),
-  ]);
-  const foc = await probeDailyFocSupport(daily);
-
-  cachedCoverage = { checkedAt: now, daily, hourly, foc };
-  return { daily, hourly, foc };
-}
-
-function resolveQueryPlan(
-  dateFrom: string,
-  dateTo: string,
-  coverage: CoverageWindow | null
-): QueryPlan {
-  if (coverage && dateFrom >= coverage.minDate && dateTo <= coverage.maxDate) {
-    return { mode: 'aggregate', aggFrom: dateFrom, aggTo: dateTo };
-  }
-
-  if (
-    coverage &&
-    dateFrom >= coverage.minDate &&
-    dateFrom <= coverage.maxDate &&
-    dateTo > coverage.maxDate &&
-    daysBetweenIso(coverage.maxDate, dateTo) <= MAX_HYBRID_TRAILING_DAYS
-  ) {
-    return {
-      mode: 'hybrid',
-      aggFrom: dateFrom,
-      aggTo: coverage.maxDate,
-      rawFrom: addDaysIso(coverage.maxDate, 1),
-      rawTo: dateTo,
-    };
-  }
-
-  return { mode: 'raw', rawFrom: dateFrom, rawTo: dateTo };
-}
-
-function checkRawAllStoresGuardrail(
-  plan: QueryPlan,
-  locationSelection: ResolvedLocationFilter,
-  tableLabel: string,
-  coverage: CoverageWindow | null
-): string | null {
-  const isHeavyMultiRaw =
-    locationSelection.isAllStores || locationSelection.selectedLocations.length > 10;
-  if (!isHeavyMultiRaw || plan.mode !== 'raw' || !plan.rawFrom || !plan.rawTo) {
-    return null;
-  }
-  const spanDays = daysBetweenIso(plan.rawFrom, plan.rawTo) + 1;
-  if (spanDays <= MAX_RAW_ALL_STORES_DAYS) {
-    return null;
-  }
-
-  const coverageHint = coverage
-    ? `${tableLabel} currently covers ${coverage.minDate} to ${coverage.maxDate}. Backfill the requested dates using dbo.usp_Backfill_agg_daily_menuitem.`
-    : `${tableLabel} is not populated yet. Run database/007_menu_item_aggregates.sql and dbo.usp_Backfill_agg_daily_menuitem to enable fast multi-month ALL STORES queries.`;
-
-  return `Multi-store raw query is limited to ${MAX_RAW_ALL_STORES_DAYS} days when pre-aggregated data is unavailable (requested ${spanDays} days). ${coverageHint}`;
 }
 
 function buildLocationFilter(

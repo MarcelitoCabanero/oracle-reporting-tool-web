@@ -18,6 +18,8 @@ import { promotionsRouter } from './modules/promotions/promotions.routes.js';
 import { salesTargetRouter } from './modules/salestarget/salestarget.routes.js';
 import { financeInsightRouter } from './modules/financeinsight/financeinsight.routes.js';
 import { announcementsRouter } from './modules/announcements/announcements.routes.js';
+import { manpowerBudgetRouter } from './modules/manpowerbudget/manpowerBudget.routes.js';
+import { viberSalesRouter } from './modules/vibersales/viberSales.routes.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -52,6 +54,8 @@ app.use('/api/reports/system-sales', requireAuth, requireModuleAccess('system-sa
 app.use('/api/reports/promotions', requireAuth, requireModuleAccess('promotions'), promotionsRouter);
 app.use('/api/reports/sales-target', requireAuth, requireModuleAccess('sales-target'), salesTargetRouter);
 app.use('/api/reports/finance-insight', requireAuth, requireModuleAccess('finance-insight'), financeInsightRouter);
+app.use('/api/reports/manpower-budget', requireAuth, requireModuleAccess('manpower-budget'), manpowerBudgetRouter);
+app.use('/api/reports/viber-sales', requireAuth, requireModuleAccess('viber-sales'), viberSalesRouter);
 
 // Serve built frontend static assets in production / Docker
 const clientDistCandidates = [

@@ -16,6 +16,7 @@ export interface PromoSkuCampaignTag {
 }
 
 let promoSkuTagsTableEnsured = false;
+let ensurePromoSkuTagsPromise: Promise<void> | null = null;
 
 function formatDateOnly(value: unknown): string | null {
   if (!value) return null;
@@ -70,30 +71,41 @@ export function parseStoreScope(raw: unknown): { storeScope: string; storeNames:
   };
 }
 
-async function createPromoSkuTagsTableV2(pool: sql.ConnectionPool): Promise<void> {
-  await pool.request().query(`
-    CREATE TABLE dbo.tbl_promo_sku_tags (
+async function createPromoSkuTagsTableV2(
+  tx: sql.Transaction,
+  tableName = 'tbl_promo_sku_tags',
+  pkName = 'PK_tbl_promo_sku_tags',
+  createIndex = true,
+): Promise<void> {
+  const indexSql = createIndex
+    ? `
+    CREATE NONCLUSTERED INDEX IX_tbl_promo_sku_tags_item_dates
+      ON dbo.${tableName} (ItemNumber, IsActive, DateFrom, DateTo);`
+    : '';
+  await new sql.Request(tx).query(`
+    CREATE TABLE dbo.${tableName} (
       TagID        INT IDENTITY(1,1) NOT NULL,
       ItemNumber   VARCHAR(50)       NOT NULL,
       CampaignName NVARCHAR(150)     NOT NULL,
       DateFrom     DATE              NULL,
       DateTo       DATE              NULL,
-      StoreScope   NVARCHAR(1000)    NOT NULL CONSTRAINT DF_tbl_promo_sku_tags_StoreScope DEFAULT (N'ALL'),
-      Notes        NVARCHAR(500)     NOT NULL CONSTRAINT DF_tbl_promo_sku_tags_Notes DEFAULT (N''),
-      IsActive     BIT               NOT NULL CONSTRAINT DF_tbl_promo_sku_tags_IsActive DEFAULT (1),
+      StoreScope   NVARCHAR(1000)    NOT NULL CONSTRAINT DF_${tableName}_StoreScope DEFAULT (N'ALL'),
+      Notes        NVARCHAR(500)     NOT NULL CONSTRAINT DF_${tableName}_Notes DEFAULT (N''),
+      IsActive     BIT               NOT NULL CONSTRAINT DF_${tableName}_IsActive DEFAULT (1),
       UpdatedBy    VARCHAR(100)      NULL,
-      UpdatedAt    DATETIME          NOT NULL CONSTRAINT DF_tbl_promo_sku_tags_UpdatedAt DEFAULT (GETDATE()),
-      CONSTRAINT PK_tbl_promo_sku_tags PRIMARY KEY CLUSTERED (TagID)
+      UpdatedAt    DATETIME          NOT NULL CONSTRAINT DF_${tableName}_UpdatedAt DEFAULT (GETDATE()),
+      CONSTRAINT ${pkName} PRIMARY KEY CLUSTERED (TagID)
     );
-
-    CREATE NONCLUSTERED INDEX IX_tbl_promo_sku_tags_item_dates
-      ON dbo.tbl_promo_sku_tags (ItemNumber, IsActive, DateFrom, DateTo);
+    ${indexSql}
   `);
 }
 
-async function seedDefaultPromoSkuTags(pool: sql.ConnectionPool): Promise<void> {
-  await pool.request().query(`
-    INSERT INTO dbo.tbl_promo_sku_tags (ItemNumber, CampaignName, DateFrom, DateTo, StoreScope, Notes, UpdatedBy)
+async function seedDefaultPromoSkuTags(
+  tx: sql.Transaction,
+  tableName = 'tbl_promo_sku_tags',
+): Promise<void> {
+  await new sql.Request(tx).query(`
+    INSERT INTO dbo.${tableName} (ItemNumber, CampaignName, DateFrom, DateTo, StoreScope, Notes, UpdatedBy)
     VALUES
       ('9711078', N'Higalaay Festival Promo', NULL, NULL, N'ALL', N'Generic Promo SetA SKU — set exact campaign dates & participating stores in Administration -> Promo SKU Tags.', 'system'),
       ('9711078', N'Dinagyang Festival Promo', NULL, NULL, N'ALL', N'Generic Promo SetA SKU — set exact campaign dates & participating stores in Administration -> Promo SKU Tags.', 'system'),
@@ -105,97 +117,135 @@ async function seedDefaultPromoSkuTags(pool: sql.ConnectionPool): Promise<void> 
 
 /**
  * Ensures dbo.tbl_promo_sku_tags exists in the campaign-run schema (TagID PK)
- * and upgrades the earlier single-row-per-ItemNumber schema cleanly in-place if present.
- * Uses separate queries so SQL Server never hits batch compile-time column validation
- * or STRING_SPLIT compatibility-level errors.
+ * and upgrades the earlier single-row-per-ItemNumber schema atomically inside
+ * a single SQL transaction. Caches the in-flight promise to prevent concurrent races.
  */
 export async function ensurePromoSkuTagsTable(pool: sql.ConnectionPool): Promise<void> {
   if (promoSkuTagsTableEnsured) return;
+  if (ensurePromoSkuTagsPromise) return ensurePromoSkuTagsPromise;
 
-  const probe = await pool.request().query(`
-    SELECT
-      CASE WHEN OBJECT_ID('dbo.tbl_promo_sku_tags', 'U') IS NOT NULL THEN 1 ELSE 0 END AS tableExists,
-      CASE WHEN COL_LENGTH('dbo.tbl_promo_sku_tags', 'TagID') IS NOT NULL THEN 1 ELSE 0 END AS hasTagId
-  `);
-
-  const row = probe.recordset[0] ?? {};
-  const tableExists = Boolean(row.tableExists);
-  const hasTagId = Boolean(row.hasTagId);
-
-  if (!tableExists) {
-    await createPromoSkuTagsTableV2(pool);
-    await seedDefaultPromoSkuTags(pool);
-    promoSkuTagsTableEnsured = true;
-    return;
-  }
-
-  if (!hasTagId) {
-    // Migrate legacy single-row schema (ItemNumber PK, IsGeneric, CampaignAliases, Notes) in JS
-    const legacyRowsRes = await pool.request().query(`
+  ensurePromoSkuTagsPromise = (async () => {
+    const probe = await pool.request().query(`
       SELECT
-        LTRIM(RTRIM(ItemNumber)) AS itemNumber,
-        IsGeneric AS isGeneric,
-        ISNULL(CampaignAliases, N'') AS campaignAliases,
-        ISNULL(Notes, N'') AS notes,
-        UpdatedBy AS updatedBy
-      FROM dbo.tbl_promo_sku_tags
+        CASE WHEN OBJECT_ID('dbo.tbl_promo_sku_tags', 'U') IS NOT NULL THEN 1 ELSE 0 END AS tableExists,
+        CASE WHEN COL_LENGTH('dbo.tbl_promo_sku_tags', 'TagID') IS NOT NULL THEN 1 ELSE 0 END AS hasTagId
     `);
 
-    const migratedEntries: Array<{
-      itemNumber: string;
-      campaignName: string;
-      notes: string;
-      updatedBy: string;
-    }> = [];
+    const row = probe.recordset[0] ?? {};
+    const tableExists = Boolean(row.tableExists);
+    const hasTagId = Boolean(row.hasTagId);
 
-    for (const r of legacyRowsRes.recordset) {
-      if (!r.isGeneric) continue;
-      const itemNumber = String(r.itemNumber ?? '').trim();
-      if (!itemNumber) continue;
-      const rawAliases = String(r.campaignAliases ?? '').trim();
-      const notes = String(r.notes ?? '').trim();
-      const updatedBy = String(r.updatedBy ?? 'system').trim() || 'system';
-      const names = rawAliases
-        ? rawAliases
-            .split(',')
-            .map((s) => s.trim())
-            .filter(Boolean)
-        : ['Shared Promo Campaign'];
+    if (!tableExists) {
+      const tx = new sql.Transaction(pool);
+      await tx.begin();
+      try {
+        await createPromoSkuTagsTableV2(tx);
+        await seedDefaultPromoSkuTags(tx);
+        await tx.commit();
+      } catch (err) {
+        try {
+          await tx.rollback();
+        } catch {
+          // Ignore rollback failure when transaction is already aborted
+        }
+        throw err;
+      }
+      promoSkuTagsTableEnsured = true;
+      return;
+    }
 
-      for (const name of names) {
-        migratedEntries.push({
-          itemNumber,
-          campaignName: name.slice(0, 150),
-          notes: notes.slice(0, 500),
-          updatedBy: updatedBy.slice(0, 100),
-        });
+    if (!hasTagId) {
+      const tx = new sql.Transaction(pool);
+      await tx.begin();
+      try {
+        // Migrate legacy single-row schema inside one atomic transaction (never drops without rollback safety)
+        const legacyRowsRes = await new sql.Request(tx).query(`
+          SELECT
+            LTRIM(RTRIM(ItemNumber)) AS itemNumber,
+            IsGeneric AS isGeneric,
+            ISNULL(CampaignAliases, N'') AS campaignAliases,
+            ISNULL(Notes, N'') AS notes,
+            UpdatedBy AS updatedBy
+          FROM dbo.tbl_promo_sku_tags
+        `);
+
+        const migratedEntries: Array<{
+          itemNumber: string;
+          campaignName: string;
+          notes: string;
+          updatedBy: string;
+        }> = [];
+
+        for (const r of legacyRowsRes.recordset) {
+          if (!r.isGeneric) continue;
+          const itemNumber = String(r.itemNumber ?? '').trim();
+          if (!itemNumber) continue;
+          const rawAliases = String(r.campaignAliases ?? '').trim();
+          const notes = String(r.notes ?? '').trim();
+          const updatedBy = String(r.updatedBy ?? 'system').trim() || 'system';
+          const names = rawAliases
+            ? rawAliases
+                .split(',')
+                .map((s) => s.trim())
+                .filter(Boolean)
+            : ['Shared Promo Campaign'];
+
+          for (const name of names) {
+            migratedEntries.push({
+              itemNumber,
+              campaignName: name.slice(0, 150),
+              notes: notes.slice(0, 500),
+              updatedBy: updatedBy.slice(0, 100),
+            });
+          }
+        }
+
+        await createPromoSkuTagsTableV2(tx, 'tbl_promo_sku_tags_v2', 'PK_tbl_promo_sku_tags_v2', false);
+
+        if (migratedEntries.length > 0) {
+          for (const entry of migratedEntries) {
+            await new sql.Request(tx)
+              .input('itemNumber', sql.VarChar(50), entry.itemNumber)
+              .input('campaignName', sql.NVarChar(150), entry.campaignName)
+              .input('notes', sql.NVarChar(500), entry.notes)
+              .input('updatedBy', sql.VarChar(100), entry.updatedBy)
+              .query(`
+                INSERT INTO dbo.tbl_promo_sku_tags_v2
+                  (ItemNumber, CampaignName, DateFrom, DateTo, StoreScope, Notes, IsActive, UpdatedBy, UpdatedAt)
+                VALUES
+                  (@itemNumber, @campaignName, NULL, NULL, N'ALL', @notes, 1, @updatedBy, GETDATE());
+              `);
+          }
+        } else {
+          await seedDefaultPromoSkuTags(tx, 'tbl_promo_sku_tags_v2');
+        }
+
+        await new sql.Request(tx).query(`
+          DROP TABLE dbo.tbl_promo_sku_tags;
+          EXEC sp_rename 'dbo.tbl_promo_sku_tags_v2', 'tbl_promo_sku_tags';
+          EXEC sp_rename 'dbo.PK_tbl_promo_sku_tags_v2', 'PK_tbl_promo_sku_tags', 'OBJECT';
+          CREATE NONCLUSTERED INDEX IX_tbl_promo_sku_tags_item_dates
+            ON dbo.tbl_promo_sku_tags (ItemNumber, IsActive, DateFrom, DateTo);
+        `);
+
+        await tx.commit();
+      } catch (err) {
+        try {
+          await tx.rollback();
+        } catch {
+          // Ignore rollback failure when transaction is already aborted
+        }
+        throw err;
       }
     }
 
-    await pool.request().query(`DROP TABLE dbo.tbl_promo_sku_tags;`);
-    await createPromoSkuTagsTableV2(pool);
+    promoSkuTagsTableEnsured = true;
+  })().catch((err) => {
+    ensurePromoSkuTagsPromise = null;
+    throw err;
+  });
 
-    if (migratedEntries.length > 0) {
-      for (const entry of migratedEntries) {
-        await pool
-          .request()
-          .input('itemNumber', sql.VarChar(50), entry.itemNumber)
-          .input('campaignName', sql.NVarChar(150), entry.campaignName)
-          .input('notes', sql.NVarChar(500), entry.notes)
-          .input('updatedBy', sql.VarChar(100), entry.updatedBy)
-          .query(`
-            INSERT INTO dbo.tbl_promo_sku_tags
-              (ItemNumber, CampaignName, DateFrom, DateTo, StoreScope, Notes, IsActive, UpdatedBy, UpdatedAt)
-            VALUES
-              (@itemNumber, @campaignName, NULL, NULL, N'ALL', @notes, 1, @updatedBy, GETDATE());
-          `);
-      }
-    } else {
-      await seedDefaultPromoSkuTags(pool);
-    }
-  }
-
-  promoSkuTagsTableEnsured = true;
+  return ensurePromoSkuTagsPromise;
 }
 
 /**

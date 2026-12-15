@@ -31,12 +31,16 @@ function getPageTitle(page: Page): string {
       return 'Promotion Monitoring & Analytics';
     case 'sales-target':
       return 'Quarterly Sales Target & Analytics';
+    case 'viber-sales':
+      return 'Viber Sales (EOD Verification)';
     case 'tender-listing':
       return 'Tender Listing';
     case 'rof':
       return 'Remittance of Funds';
     case 'deposit':
       return 'Deposit Monitoring';
+    case 'manpower-budget':
+      return 'Manpower Budget';
     case 'announcements':
       return 'Store Announcements';
     case 'user-management':

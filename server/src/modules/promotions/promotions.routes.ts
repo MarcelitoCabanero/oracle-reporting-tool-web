@@ -1,4 +1,4 @@
-import { Router } from 'express';
+import { Router, type Response } from 'express';
 import { getPool, sql } from '../../database/db.js';
 import { requireAuth, type AuthenticatedRequest } from '../auth/auth.middleware.js';
 import {
@@ -6,30 +6,34 @@ import {
   enforceStoreScope,
   listScopedStoresHandler,
   resolveLocationSelection,
+  type ResolvedLocationFilter,
 } from '../auth/storeScope.js';
+import {
+  MAX_RAW_ALL_STORES_DAYS,
+  addDaysIso,
+  checkRawAllStoresGuardrail,
+  daysBetweenIso,
+  formatDateOnly,
+  getAggMenuItemCoverage,
+  resolveQueryPlan,
+  validateIsoDateRange,
+  type QueryPlan,
+} from '../menuitem/aggMenuItem.js';
 import { fetchPromoSkuTagsByItem } from './promoSkuTags.js';
 
 export const promotionsRouter = Router();
 
-// Protect all Promotions endpoints with requireAuth
+// Protect all Promotions endpoints with requireAuth + RBAC store scoping
 promotionsRouter.use(requireAuth);
 promotionsRouter.use(enforceStoreScope);
 
-const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const MAX_PROMO_ITEMS = 200;
+const INT_STR_RE = /^-?\d+$/;
+const INT32_MIN = -2_147_483_648;
+const INT32_MAX = 2_147_483_647;
+const NUMERIC_SQL_TYPES = new Set(['int', 'bigint', 'smallint', 'tinyint', 'numeric', 'decimal']);
 
-function formatDateOnly(value: unknown): string {
-  if (value instanceof Date) {
-    const year = value.getUTCFullYear();
-    const month = String(value.getUTCMonth() + 1).padStart(2, '0');
-    const day = String(value.getUTCDate()).padStart(2, '0');
-    return `${year}-${month}-${day}`;
-  }
-  const str = String(value ?? '');
-  return str.includes('T') ? (str.split('T')[0] ?? str) : str;
-}
-
-function parsePromoItemNumbers(body: Record<string, unknown> | undefined): string[] {
+export function parsePromoItemNumbers(body: Record<string, unknown> | undefined): string[] {
   const seen = new Set<string>();
   const items: string[] = [];
 
@@ -55,28 +59,66 @@ function parsePromoItemNumbers(body: Record<string, unknown> | undefined): strin
   return items;
 }
 
-function applyPromoFilterSql(
+function bindTypedItemParam(
+  request: sql.Request,
+  paramName: string,
+  code: string,
+  numericColumn: boolean,
+): boolean {
+  if (!numericColumn) {
+    request.input(paramName, sql.VarChar(50), code);
+    return true;
+  }
+  if (!INT_STR_RE.test(code)) {
+    return false;
+  }
+  const num = Number(code);
+  if (!Number.isSafeInteger(num)) {
+    return false;
+  }
+  if (num >= INT32_MIN && num <= INT32_MAX) {
+    request.input(paramName, sql.Int, num);
+  } else {
+    request.input(paramName, sql.BigInt, num);
+  }
+  return true;
+}
+
+export function applyPromoFilterSql(
   request: sql.Request,
   itemNumbers: string[],
   promoName: string,
-  alias = 'd'
+  alias = 'd',
+  options?: { itemCol?: string; nameCol?: string; numericItemNumber?: boolean },
 ): string {
+  const itemCol = options?.itemCol ?? 'ITEMNUMBER';
+  const nameCol = options?.nameCol ?? 'ITEMNAME';
+  const numericItemNumber = options?.numericItemNumber ?? false;
+  const colRef = alias ? `${alias}.${itemCol}` : itemCol;
+  const nameRef = alias ? `${alias}.${nameCol}` : nameCol;
+
   if (itemNumbers.length > 0) {
-    const placeholders = itemNumbers.map((code, idx) => {
+    const placeholders: string[] = [];
+    for (let idx = 0; idx < itemNumbers.length; idx++) {
       const param = `promoItem${idx}`;
-      request.input(param, sql.VarChar(50), code);
-      return `@${param}`;
-    });
-    return `AND CAST(${alias}.Itemnumber AS VARCHAR(50)) IN (${placeholders.join(', ')})`;
+      if (bindTypedItemParam(request, param, itemNumbers[idx]!, numericItemNumber)) {
+        placeholders.push(`@${param}`);
+      }
+    }
+    if (placeholders.length === 0) {
+      return 'AND 1 = 0';
+    }
+    return `AND ${colRef} IN (${placeholders.join(', ')})`;
   }
+
   if (promoName) {
     request.input('promoName', sql.VarChar(255), promoName);
-    return `AND ${alias}.ITEMNAME = @promoName`;
+    return `AND ${nameRef} = @promoName`;
   }
   return '';
 }
 
-function shiftIsoDateByYears(isoDate: string, deltaYears: number): string {
+export function shiftIsoDateByYears(isoDate: string, deltaYears: number): string {
   const [yearStr, monthStr, dayStr] = isoDate.split('-');
   const targetYear = Number(yearStr) + deltaYears;
   const month = Number(monthStr);
@@ -86,89 +128,58 @@ function shiftIsoDateByYears(isoDate: string, deltaYears: number): string {
   return `${String(targetYear).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(safeDay).padStart(2, '0')}`;
 }
 
-function shiftIsoDateByDays(isoDate: string, deltaDays: number): string {
-  const d = new Date(`${isoDate}T00:00:00Z`);
-  d.setUTCDate(d.getUTCDate() + deltaDays);
-  return d.toISOString().slice(0, 10);
-}
-
-function daysBetweenIso(from: string, to: string): number {
-  const fromMs = new Date(`${from}T00:00:00Z`).getTime();
-  const toMs = new Date(`${to}T00:00:00Z`).getTime();
-  return Math.round((toMs - fromMs) / 86_400_000);
-}
-
-function computeGrowthPct(current: number, previous: number): number | null {
+export function computeGrowthPct(current: number, previous: number): number | null {
   if (!Number.isFinite(previous) || Math.abs(previous) < 0.005) {
     return null;
   }
   return ((current - previous) / Math.abs(previous)) * 100;
 }
 
+export function checkAllStoresCheckDetailsGuardrail(
+  locationSelection: ResolvedLocationFilter,
+  dateFrom: string,
+  dateTo: string,
+): string | null {
+  const isHeavyMulti =
+    locationSelection.isAllStores || locationSelection.selectedLocations.length > 10;
+  if (!isHeavyMulti) return null;
+  const spanDays = daysBetweenIso(dateFrom, dateTo) + 1;
+  if (spanDays <= MAX_RAW_ALL_STORES_DAYS) return null;
+  return `Receipt check drill-down across all/many stores is limited to ${MAX_RAW_ALL_STORES_DAYS} days (requested ${spanDays} days). Select a specific store or narrow the date range.`;
+}
+
+export function sanitizePromotionsError(
+  label: string,
+  error: unknown,
+): { status: number; error: string } {
+  const code = (error as { code?: string } | null)?.code;
+  const msg = error instanceof Error ? error.message : String(error ?? '');
+  if (code === 'ETIMEOUT' || /timeout/i.test(msg)) {
+    return {
+      status: 504,
+      error: `Request timed out while loading ${label}. Please narrow the date range or select fewer stores and try again.`,
+    };
+  }
+  return {
+    status: 500,
+    error: `Failed to retrieve ${label}. Please try again or contact support.`,
+  };
+}
+
+function handlePromotionsError(res: Response, label: string, error: unknown): void {
+  console.error(`Error fetching ${label}:`, error);
+  const { status, error: message } = sanitizePromotionsError(label, error);
+  res.status(status).json({ error: message });
+}
+
 interface DtsDetailsMeta {
   majorCol: string | null;
   familyCol: string | null;
+  itemNumberIsNumeric: boolean;
   hasGuestCheckId: boolean;
   hasFcrInvNum: boolean;
   hasTransDatetime: boolean;
-  hasRevenueCenterName: boolean;
   hasNetSales: boolean;
-}
-
-let cachedDtsMeta: DtsDetailsMeta | null = null;
-
-async function resolveDtsDetailsMeta(pool: sql.ConnectionPool): Promise<DtsDetailsMeta> {
-  if (cachedDtsMeta) {
-    return cachedDtsMeta;
-  }
-
-  try {
-    const colRes = await pool.request().query(`
-      SELECT COLUMN_NAME
-      FROM INFORMATION_SCHEMA.COLUMNS
-      WHERE TABLE_SCHEMA = 'dbo'
-        AND TABLE_NAME = 'dts_details'
-    `);
-
-    const cols = new Map<string, string>();
-    for (const row of colRes.recordset) {
-      const name = String(row.COLUMN_NAME ?? '');
-      cols.set(name.toUpperCase(), name);
-    }
-
-    const majorCol =
-      cols.get('MAJORGROUPNAME') ??
-      cols.get('MAJORGROUP') ??
-      cols.get('MAJOR_GROUP') ??
-      null;
-
-    const familyCol =
-      cols.get('FAMILYGROUPNAME') ??
-      cols.get('FAMILYGROUP') ??
-      cols.get('FAMILY_GROUP') ??
-      null;
-
-    cachedDtsMeta = {
-      majorCol,
-      familyCol,
-      hasGuestCheckId: cols.has('GUESTCHECKID'),
-      hasFcrInvNum: cols.has('FCRINVNUM'),
-      hasTransDatetime: cols.has('TRANSDATETIME'),
-      hasRevenueCenterName: cols.has('REVENUECENTERNAME'),
-      hasNetSales: cols.has('NETSALES'),
-    };
-    return cachedDtsMeta;
-  } catch {
-    return {
-      majorCol: 'MAJORGROUPNAME',
-      familyCol: 'FAMILYGROUPNAME',
-      hasGuestCheckId: true,
-      hasFcrInvNum: true,
-      hasTransDatetime: true,
-      hasRevenueCenterName: true,
-      hasNetSales: true,
-    };
-  }
 }
 
 interface DtsObjectMeta {
@@ -178,7 +189,75 @@ interface DtsObjectMeta {
   familyCol: string | null;
 }
 
+interface RawPromoContext {
+  dtsMeta: DtsDetailsMeta;
+  objMeta: DtsObjectMeta;
+  hasDirectMajor: boolean;
+  hasDirectFamily: boolean;
+  needsObjectJoin: boolean;
+  checkCountExpr: string;
+  netSalesExpr: string;
+}
+
+let cachedDtsMeta: DtsDetailsMeta | null = null;
 let cachedDtsObjectMeta: DtsObjectMeta | null = null;
+
+async function resolveDtsDetailsMeta(pool: sql.ConnectionPool): Promise<DtsDetailsMeta> {
+  if (cachedDtsMeta) {
+    return cachedDtsMeta;
+  }
+
+  try {
+    const colRes = await pool.request().query(`
+      SELECT COLUMN_NAME, DATA_TYPE
+      FROM INFORMATION_SCHEMA.COLUMNS
+      WHERE TABLE_SCHEMA = 'dbo'
+        AND TABLE_NAME = 'dts_details'
+    `);
+
+    const cols = new Map<string, { name: string; dataType: string }>();
+    for (const row of colRes.recordset) {
+      const name = String(row.COLUMN_NAME ?? '');
+      const dataType = String(row.DATA_TYPE ?? '').toLowerCase();
+      cols.set(name.toUpperCase(), { name, dataType });
+    }
+
+    const majorCol =
+      cols.get('MAJORGROUPNAME')?.name ??
+      cols.get('MAJORGROUP')?.name ??
+      cols.get('MAJOR_GROUP')?.name ??
+      null;
+
+    const familyCol =
+      cols.get('FAMILYGROUPNAME')?.name ??
+      cols.get('FAMILYGROUP')?.name ??
+      cols.get('FAMILY_GROUP')?.name ??
+      null;
+
+    const itemNumType = cols.get('ITEMNUMBER')?.dataType ?? '';
+
+    cachedDtsMeta = {
+      majorCol,
+      familyCol,
+      itemNumberIsNumeric: NUMERIC_SQL_TYPES.has(itemNumType),
+      hasGuestCheckId: cols.has('GUESTCHECKID'),
+      hasFcrInvNum: cols.has('FCRINVNUM'),
+      hasTransDatetime: cols.has('TRANSDATETIME'),
+      hasNetSales: cols.has('NETSALES'),
+    };
+    return cachedDtsMeta;
+  } catch {
+    return {
+      majorCol: 'MAJORGROUPNAME',
+      familyCol: 'FAMILYGROUPNAME',
+      itemNumberIsNumeric: true,
+      hasGuestCheckId: true,
+      hasFcrInvNum: true,
+      hasTransDatetime: true,
+      hasNetSales: true,
+    };
+  }
+}
 
 async function resolveDtsObjectMeta(pool: sql.ConnectionPool): Promise<DtsObjectMeta> {
   if (cachedDtsObjectMeta) {
@@ -199,34 +278,31 @@ async function resolveDtsObjectMeta(pool: sql.ConnectionPool): Promise<DtsObject
       cols.set(name.toUpperCase(), name);
     }
 
-    const itemNumCol =
-      cols.get('ITEMNUMBER') ??
-      cols.get('OBJECTNUMBER') ??
-      cols.get('ITEMCODE') ??
-      cols.get('ITEM_NUMBER') ??
-      'itemnumber';
-
-    const itemNameCol =
-      cols.get('ITEMNAME') ??
-      cols.get('OBJECTNAME') ??
-      cols.get('NAME') ??
-      cols.get('DESCRIPTION') ??
-      cols.get('ITEM_NAME') ??
-      'itemname';
-
-    const majorCol =
-      cols.get('MAJORGROUP') ??
-      cols.get('MAJORGROUPNAME') ??
-      cols.get('MAJOR_GROUP') ??
-      'majorgroup';
-
-    const familyCol =
-      cols.get('FAMILYGROUP') ??
-      cols.get('FAMILYGROUPNAME') ??
-      cols.get('FAMILY_GROUP') ??
-      null;
-
-    cachedDtsObjectMeta = { itemNumCol, itemNameCol, majorCol, familyCol };
+    cachedDtsObjectMeta = {
+      itemNumCol:
+        cols.get('ITEMNUMBER') ??
+        cols.get('OBJECTNUMBER') ??
+        cols.get('ITEMCODE') ??
+        cols.get('ITEM_NUMBER') ??
+        'itemnumber',
+      itemNameCol:
+        cols.get('ITEMNAME') ??
+        cols.get('OBJECTNAME') ??
+        cols.get('NAME') ??
+        cols.get('DESCRIPTION') ??
+        cols.get('ITEM_NAME') ??
+        'itemname',
+      majorCol:
+        cols.get('MAJORGROUP') ??
+        cols.get('MAJORGROUPNAME') ??
+        cols.get('MAJOR_GROUP') ??
+        'majorgroup',
+      familyCol:
+        cols.get('FAMILYGROUP') ??
+        cols.get('FAMILYGROUPNAME') ??
+        cols.get('FAMILY_GROUP') ??
+        null,
+    };
     return cachedDtsObjectMeta;
   } catch {
     return {
@@ -238,6 +314,701 @@ async function resolveDtsObjectMeta(pool: sql.ConnectionPool): Promise<DtsObject
   }
 }
 
+async function buildRawPromoContext(pool: sql.ConnectionPool): Promise<RawPromoContext> {
+  const [dtsMeta, objMeta] = await Promise.all([
+    resolveDtsDetailsMeta(pool),
+    resolveDtsObjectMeta(pool),
+  ]);
+  const hasDirectMajor = Boolean(dtsMeta.majorCol);
+  const hasDirectFamily = Boolean(dtsMeta.familyCol);
+  return {
+    dtsMeta,
+    objMeta,
+    hasDirectMajor,
+    hasDirectFamily,
+    needsObjectJoin: !hasDirectMajor || !hasDirectFamily,
+    checkCountExpr: dtsMeta.hasGuestCheckId
+      ? 'COUNT(DISTINCT d.GUESTCHECKID)'
+      : dtsMeta.hasFcrInvNum
+      ? 'COUNT(DISTINCT d.FCRINVNUM)'
+      : 'COUNT(*)',
+    netSalesExpr: dtsMeta.hasNetSales ? 'SUM(ISNULL(d.netsales, d.linetotal))' : 'SUM(d.linetotal)',
+  };
+}
+
+function buildObjLookupCte(objMeta: DtsObjectMeta): string {
+  const familyExpr = objMeta.familyCol
+    ? `MAX(NULLIF(LTRIM(RTRIM(CAST([${objMeta.familyCol}] AS VARCHAR(100)))), ''))`
+    : `CAST(NULL AS VARCHAR(100))`;
+  return `
+    ObjLookup AS (
+      SELECT
+        LTRIM(RTRIM(CAST([${objMeta.itemNumCol}] AS VARCHAR(50)))) AS itemnumber,
+        MAX(NULLIF(LTRIM(RTRIM(CAST([${objMeta.majorCol}] AS VARCHAR(100)))), '')) AS majorgroup,
+        ${familyExpr} AS familygroup
+      FROM dbo.dts_object
+      GROUP BY LTRIM(RTRIM(CAST([${objMeta.itemNumCol}] AS VARCHAR(50))))
+    )
+  `;
+}
+
+function aggCheckCountSelect(hasCheckCount: boolean, alias = ''): string {
+  if (!hasCheckCount) return 'CAST(0 AS INT)';
+  const col = alias ? `${alias}.check_count` : 'check_count';
+  return `ISNULL(SUM(ISNULL(${col}, 0)), 0)`;
+}
+
+// ============================================================================
+// SUMMARY QUERY HELPERS (AGGREGATE / HYBRID / RAW — SINGLE QUERY PER SOURCE)
+// ============================================================================
+
+interface SummaryRow {
+  locationName: string;
+  itemNumber: string;
+  itemName: string;
+  familyGroup: string;
+  qty: number;
+  amt: number;
+  netSales: number;
+  checkCount: number;
+}
+
+interface DailyTrendRow {
+  businessDate: string;
+  qty: number;
+  amt: number;
+  netSales: number;
+  checkCount: number;
+}
+
+interface SummaryResultSet {
+  rows: SummaryRow[];
+  dailyTrend: DailyTrendRow[];
+}
+
+function splitGroupingSetsSummary(recordset: Array<Record<string, unknown>>): SummaryResultSet {
+  const rows: SummaryRow[] = [];
+  const dailyTrend: DailyTrendRow[] = [];
+
+  for (const r of recordset) {
+    const isSummaryRow = Number(r.isSummaryRow ?? 0) === 1;
+    if (isSummaryRow) {
+      const locationName = String(r.locationName ?? '').trim();
+      const itemNumber = String(r.itemNumber ?? '').trim();
+      if (!locationName && !itemNumber) continue;
+      rows.push({
+        locationName,
+        itemNumber,
+        itemName: String(r.itemName ?? '').trim(),
+        familyGroup: String(r.familyGroup ?? '').trim() || 'Promotion',
+        qty: Number(r.qty ?? 0),
+        amt: Number(r.amt ?? 0),
+        netSales: Number(r.netSales ?? 0),
+        checkCount: Number(r.checkCount ?? 0),
+      });
+    } else if (r.businessDate) {
+      dailyTrend.push({
+        businessDate: formatDateOnly(r.businessDate),
+        qty: Number(r.qty ?? 0),
+        amt: Number(r.amt ?? 0),
+        netSales: Number(r.netSales ?? 0),
+        checkCount: Number(r.checkCount ?? 0),
+      });
+    }
+  }
+
+  return { rows, dailyTrend };
+}
+
+async function querySummaryFromAgg(params: {
+  pool: sql.ConnectionPool;
+  dateFrom: string;
+  dateTo: string;
+  locationSelection: ResolvedLocationFilter;
+  allowedStores: string[] | undefined;
+  itemNumbers: string[];
+  promoName: string;
+  hasCheckCount: boolean;
+}): Promise<SummaryResultSet> {
+  const { pool, dateFrom, dateTo, locationSelection, allowedStores, itemNumbers, promoName, hasCheckCount } = params;
+  const request = pool
+    .request()
+    .input('dateFrom', sql.Date, dateFrom)
+    .input('dateTo', sql.Date, dateTo);
+
+  const locWhere = applyLocationFilterSql(request, locationSelection, allowedStores, 'a.locationname');
+  const promoWhere = applyPromoFilterSql(request, itemNumbers, promoName, 'a', {
+    itemCol: 'itemnumber',
+    nameCol: 'itemname',
+    numericItemNumber: false,
+  });
+
+  const res = await request.query(`
+    SELECT
+      GROUPING(a.businessdate) AS isSummaryRow,
+      a.businessdate AS businessDate,
+      a.locationname AS locationName,
+      a.itemnumber AS itemNumber,
+      MAX(a.itemname) AS itemName,
+      MAX(a.familygroup) AS familyGroup,
+      ISNULL(SUM(a.qty), 0) AS qty,
+      ISNULL(SUM(a.gross_amount), 0) AS amt,
+      ISNULL(SUM(a.net_sales), 0) AS netSales,
+      ${aggCheckCountSelect(hasCheckCount, 'a')} AS checkCount
+    FROM dbo.agg_daily_menuitem a
+    WHERE a.majorgroup = 'Promotion'
+      AND a.businessdate BETWEEN @dateFrom AND @dateTo
+      ${locWhere}
+      ${promoWhere}
+    GROUP BY GROUPING SETS (
+      (a.locationname, a.itemnumber),
+      (a.businessdate)
+    )
+  `);
+
+  return splitGroupingSetsSummary(res.recordset);
+}
+
+async function querySummaryFromRaw(params: {
+  pool: sql.ConnectionPool;
+  ctx: RawPromoContext;
+  dateFrom: string;
+  dateTo: string;
+  locationSelection: ResolvedLocationFilter;
+  allowedStores: string[] | undefined;
+  itemNumbers: string[];
+  promoName: string;
+}): Promise<SummaryResultSet> {
+  const { pool, ctx, dateFrom, dateTo, locationSelection, allowedStores, itemNumbers, promoName } = params;
+  const request = pool
+    .request()
+    .input('dateFrom', sql.Date, dateFrom)
+    .input('dateTo', sql.Date, dateTo);
+
+  const locWhere = applyLocationFilterSql(request, locationSelection, allowedStores, 'd.locationname');
+  const promoWhere = applyPromoFilterSql(request, itemNumbers, promoName, 'd', {
+    itemCol: 'ITEMNUMBER',
+    nameCol: 'ITEMNAME',
+    numericItemNumber: ctx.dtsMeta.itemNumberIsNumeric,
+  });
+
+  if (!ctx.needsObjectJoin) {
+    const res = await request.query(`
+      SELECT
+        GROUPING(d.businessdate) AS isSummaryRow,
+        d.businessdate AS businessDate,
+        d.locationname AS locationName,
+        LTRIM(RTRIM(CAST(d.ITEMNUMBER AS VARCHAR(50)))) AS itemNumber,
+        MAX(d.ITEMNAME) AS itemName,
+        MAX(d.[${ctx.dtsMeta.familyCol!}]) AS familyGroup,
+        ISNULL(SUM(d.LINECOUNT), 0) AS qty,
+        ISNULL(SUM(d.linetotal), 0) AS amt,
+        ISNULL(${ctx.netSalesExpr}, 0) AS netSales,
+        ${ctx.checkCountExpr} AS checkCount
+      FROM dbo.dts_details d
+      WHERE d.[${ctx.dtsMeta.majorCol!}] = 'Promotion'
+        AND d.TRANSACTIONTYPE = 'Item Sale'
+        AND d.businessdate BETWEEN @dateFrom AND @dateTo
+        ${locWhere}
+        ${promoWhere}
+      GROUP BY GROUPING SETS (
+        (d.locationname, d.ITEMNUMBER),
+        (d.businessdate)
+      )
+    `);
+    return splitGroupingSetsSummary(res.recordset);
+  }
+
+  // Aggregate raw rows by ITEMNUMBER first, then join deduplicated dbo.dts_object once
+  const rawMajorWhere = ctx.hasDirectMajor ? `AND d.[${ctx.dtsMeta.majorCol!}] = 'Promotion'` : '';
+  const rawMajorSelect = ctx.hasDirectMajor
+    ? `MAX(CAST(d.[${ctx.dtsMeta.majorCol!}] AS VARCHAR(100)))`
+    : `CAST(NULL AS VARCHAR(100))`;
+  const rawFamilySelect = ctx.hasDirectFamily
+    ? `MAX(CAST(d.[${ctx.dtsMeta.familyCol!}] AS VARCHAR(100)))`
+    : `CAST(NULL AS VARCHAR(100))`;
+
+  const res = await request.query(`
+    ;WITH RawAgg AS (
+      SELECT
+        d.businessdate,
+        d.locationname,
+        LTRIM(RTRIM(CAST(d.ITEMNUMBER AS VARCHAR(50)))) AS itemNumber,
+        MAX(d.ITEMNAME) AS itemName,
+        ${rawMajorSelect} AS rawMajor,
+        ${rawFamilySelect} AS rawFamily,
+        ISNULL(SUM(d.LINECOUNT), 0) AS qty,
+        ISNULL(SUM(d.linetotal), 0) AS amt,
+        ISNULL(${ctx.netSalesExpr}, 0) AS netSales,
+        ${ctx.checkCountExpr} AS checkCount
+      FROM dbo.dts_details d
+      WHERE d.TRANSACTIONTYPE = 'Item Sale'
+        AND d.businessdate BETWEEN @dateFrom AND @dateTo
+        ${rawMajorWhere}
+        ${locWhere}
+        ${promoWhere}
+      GROUP BY d.businessdate, d.locationname, d.ITEMNUMBER
+    ),
+    ${buildObjLookupCte(ctx.objMeta)},
+    Scoped AS (
+      SELECT
+        r.businessdate,
+        r.locationname,
+        r.itemNumber,
+        r.itemName,
+        COALESCE(NULLIF(r.rawFamily, ''), o.familygroup, 'Promotion') AS familyGroup,
+        r.qty,
+        r.amt,
+        r.netSales,
+        r.checkCount
+      FROM RawAgg r
+      LEFT JOIN ObjLookup o ON o.itemnumber = r.itemNumber
+      WHERE COALESCE(NULLIF(r.rawMajor, ''), o.majorgroup) = 'Promotion'
+    )
+    SELECT
+      GROUPING(businessdate) AS isSummaryRow,
+      businessdate AS businessDate,
+      locationname AS locationName,
+      itemNumber,
+      MAX(itemName) AS itemName,
+      MAX(familyGroup) AS familyGroup,
+      ISNULL(SUM(qty), 0) AS qty,
+      ISNULL(SUM(amt), 0) AS amt,
+      ISNULL(SUM(netSales), 0) AS netSales,
+      ISNULL(SUM(checkCount), 0) AS checkCount
+    FROM Scoped
+    GROUP BY GROUPING SETS (
+      (locationname, itemNumber),
+      (businessdate)
+    )
+  `);
+
+  return splitGroupingSetsSummary(res.recordset);
+}
+
+function mergeSummaryResults(parts: SummaryResultSet[]): SummaryResultSet {
+  const rowMap = new Map<string, SummaryRow>();
+  const trendMap = new Map<string, DailyTrendRow>();
+
+  for (const part of parts) {
+    for (const r of part.rows) {
+      const key = `${r.locationName}||${r.itemNumber}`;
+      const existing = rowMap.get(key);
+      if (existing) {
+        existing.qty += r.qty;
+        existing.amt += r.amt;
+        existing.netSales += r.netSales;
+        existing.checkCount += r.checkCount;
+        if (r.itemName) existing.itemName = r.itemName;
+        if (r.familyGroup && existing.familyGroup === 'Promotion') existing.familyGroup = r.familyGroup;
+      } else {
+        rowMap.set(key, { ...r });
+      }
+    }
+
+    for (const t of part.dailyTrend) {
+      const existing = trendMap.get(t.businessDate);
+      if (existing) {
+        existing.qty += t.qty;
+        existing.amt += t.amt;
+        existing.netSales += t.netSales;
+        existing.checkCount += t.checkCount;
+      } else {
+        trendMap.set(t.businessDate, { ...t });
+      }
+    }
+  }
+
+  const rows = Array.from(rowMap.values()).sort(
+    (a, b) => b.amt - a.amt || b.qty - a.qty || a.locationName.localeCompare(b.locationName),
+  );
+  const dailyTrend = Array.from(trendMap.values()).sort((a, b) =>
+    a.businessDate.localeCompare(b.businessDate),
+  );
+  return { rows, dailyTrend };
+}
+
+// ============================================================================
+// YOY SLICE HELPERS (SINGLE QUERY PER SLICE VIA GROUPING SETS)
+// ============================================================================
+
+interface YoYSlicePart {
+  qty: number;
+  amt: number;
+  netSales: number;
+  checkCount: number;
+  activeDayCount: number;
+  locations: Set<string>;
+  promos: Array<{
+    itemNumber: string;
+    itemName: string;
+    qty: number;
+    amt: number;
+    netSales: number;
+    checkCount: number;
+  }>;
+}
+
+function parseYoYGroupingSets(recordset: Array<Record<string, unknown>>): YoYSlicePart {
+  let qty = 0;
+  let amt = 0;
+  let netSales = 0;
+  let checkCount = 0;
+  let activeDayCount = 0;
+  const locations = new Set<string>();
+  const promos: YoYSlicePart['promos'] = [];
+
+  for (const r of recordset) {
+    const grpItem = Number(r.grpItem ?? 0);
+    const grpLoc = Number(r.grpLoc ?? 0);
+
+    if (grpItem === 1 && grpLoc === 1) {
+      qty = Number(r.qty ?? 0);
+      amt = Number(r.amt ?? 0);
+      netSales = Number(r.netSales ?? 0);
+      checkCount = Number(r.checkCount ?? 0);
+      activeDayCount = Number(r.activeDayCount ?? 0);
+    } else if (grpItem === 0 && grpLoc === 1) {
+      const itemNumber = String(r.itemNumber ?? '').trim();
+      if (!itemNumber) continue;
+      promos.push({
+        itemNumber,
+        itemName: String(r.itemName ?? '').trim(),
+        qty: Number(r.qty ?? 0),
+        amt: Number(r.amt ?? 0),
+        netSales: Number(r.netSales ?? 0),
+        checkCount: Number(r.checkCount ?? 0),
+      });
+    } else if (grpItem === 1 && grpLoc === 0) {
+      const loc = String(r.locationName ?? '').trim();
+      if (loc) locations.add(loc);
+    }
+  }
+
+  return { qty, amt, netSales, checkCount, activeDayCount, locations, promos };
+}
+
+async function queryYoYSliceFromAgg(params: {
+  pool: sql.ConnectionPool;
+  dateFrom: string;
+  dateTo: string;
+  locationSelection: ResolvedLocationFilter;
+  allowedStores: string[] | undefined;
+  itemNumbers: string[];
+  hasCheckCount: boolean;
+}): Promise<YoYSlicePart> {
+  const { pool, dateFrom, dateTo, locationSelection, allowedStores, itemNumbers, hasCheckCount } = params;
+  const request = pool
+    .request()
+    .input('dateFrom', sql.Date, dateFrom)
+    .input('dateTo', sql.Date, dateTo);
+
+  const locWhere = applyLocationFilterSql(request, locationSelection, allowedStores, 'a.locationname');
+  const promoWhere = applyPromoFilterSql(request, itemNumbers, '', 'a', {
+    itemCol: 'itemnumber',
+    nameCol: 'itemname',
+    numericItemNumber: false,
+  });
+
+  const res = await request.query(`
+    SELECT
+      GROUPING(a.itemnumber) AS grpItem,
+      GROUPING(a.locationname) AS grpLoc,
+      a.itemnumber AS itemNumber,
+      a.locationname AS locationName,
+      MAX(a.itemname) AS itemName,
+      ISNULL(SUM(a.qty), 0) AS qty,
+      ISNULL(SUM(a.gross_amount), 0) AS amt,
+      ISNULL(SUM(a.net_sales), 0) AS netSales,
+      ${aggCheckCountSelect(hasCheckCount, 'a')} AS checkCount,
+      COUNT(DISTINCT a.businessdate) AS activeDayCount
+    FROM dbo.agg_daily_menuitem a
+    WHERE a.majorgroup = 'Promotion'
+      AND a.businessdate BETWEEN @dateFrom AND @dateTo
+      ${locWhere}
+      ${promoWhere}
+    GROUP BY GROUPING SETS ((), (a.itemnumber), (a.locationname))
+  `);
+
+  return parseYoYGroupingSets(res.recordset);
+}
+
+async function queryYoYSliceFromRaw(params: {
+  pool: sql.ConnectionPool;
+  ctx: RawPromoContext;
+  dateFrom: string;
+  dateTo: string;
+  locationSelection: ResolvedLocationFilter;
+  allowedStores: string[] | undefined;
+  itemNumbers: string[];
+}): Promise<YoYSlicePart> {
+  const { pool, ctx, dateFrom, dateTo, locationSelection, allowedStores, itemNumbers } = params;
+  const request = pool
+    .request()
+    .input('dateFrom', sql.Date, dateFrom)
+    .input('dateTo', sql.Date, dateTo);
+
+  const locWhere = applyLocationFilterSql(request, locationSelection, allowedStores, 'd.locationname');
+  const promoWhere = applyPromoFilterSql(request, itemNumbers, '', 'd', {
+    itemCol: 'ITEMNUMBER',
+    nameCol: 'ITEMNAME',
+    numericItemNumber: ctx.dtsMeta.itemNumberIsNumeric,
+  });
+
+  if (ctx.hasDirectMajor) {
+    const res = await request.query(`
+      SELECT
+        GROUPING(d.ITEMNUMBER) AS grpItem,
+        GROUPING(d.locationname) AS grpLoc,
+        LTRIM(RTRIM(CAST(d.ITEMNUMBER AS VARCHAR(50)))) AS itemNumber,
+        d.locationname AS locationName,
+        MAX(d.ITEMNAME) AS itemName,
+        ISNULL(SUM(d.LINECOUNT), 0) AS qty,
+        ISNULL(SUM(d.linetotal), 0) AS amt,
+        ISNULL(${ctx.netSalesExpr}, 0) AS netSales,
+        ${ctx.checkCountExpr} AS checkCount,
+        COUNT(DISTINCT d.businessdate) AS activeDayCount
+      FROM dbo.dts_details d
+      WHERE d.[${ctx.dtsMeta.majorCol!}] = 'Promotion'
+        AND d.TRANSACTIONTYPE = 'Item Sale'
+        AND d.businessdate BETWEEN @dateFrom AND @dateTo
+        ${locWhere}
+        ${promoWhere}
+      GROUP BY GROUPING SETS ((), (d.ITEMNUMBER), (d.locationname))
+    `);
+    return parseYoYGroupingSets(res.recordset);
+  }
+
+  const res = await request.query(`
+    ;WITH RawAgg AS (
+      SELECT
+        d.businessdate,
+        d.locationname,
+        LTRIM(RTRIM(CAST(d.ITEMNUMBER AS VARCHAR(50)))) AS itemNumber,
+        MAX(d.ITEMNAME) AS itemName,
+        ISNULL(SUM(d.LINECOUNT), 0) AS qty,
+        ISNULL(SUM(d.linetotal), 0) AS amt,
+        ISNULL(${ctx.netSalesExpr}, 0) AS netSales,
+        ${ctx.checkCountExpr} AS checkCount
+      FROM dbo.dts_details d
+      WHERE d.TRANSACTIONTYPE = 'Item Sale'
+        AND d.businessdate BETWEEN @dateFrom AND @dateTo
+        ${locWhere}
+        ${promoWhere}
+      GROUP BY d.businessdate, d.locationname, d.ITEMNUMBER
+    ),
+    ${buildObjLookupCte(ctx.objMeta)},
+    Scoped AS (
+      SELECT r.*
+      FROM RawAgg r
+      INNER JOIN ObjLookup o ON o.itemnumber = r.itemNumber
+      WHERE o.majorgroup = 'Promotion'
+    )
+    SELECT
+      GROUPING(itemNumber) AS grpItem,
+      GROUPING(locationname) AS grpLoc,
+      itemNumber,
+      locationname AS locationName,
+      MAX(itemName) AS itemName,
+      ISNULL(SUM(qty), 0) AS qty,
+      ISNULL(SUM(amt), 0) AS amt,
+      ISNULL(SUM(netSales), 0) AS netSales,
+      ISNULL(SUM(checkCount), 0) AS checkCount,
+      COUNT(DISTINCT businessdate) AS activeDayCount
+    FROM Scoped
+    GROUP BY GROUPING SETS ((), (itemNumber), (locationname))
+  `);
+
+  return parseYoYGroupingSets(res.recordset);
+}
+
+function mergeYoYSliceParts(parts: YoYSlicePart[]): YoYSlicePart {
+  let qty = 0;
+  let amt = 0;
+  let netSales = 0;
+  let checkCount = 0;
+  let activeDayCount = 0;
+  const locations = new Set<string>();
+  const promoMap = new Map<string, YoYSlicePart['promos'][number]>();
+
+  for (const part of parts) {
+    qty += part.qty;
+    amt += part.amt;
+    netSales += part.netSales;
+    checkCount += part.checkCount;
+    activeDayCount += part.activeDayCount;
+    for (const loc of part.locations) locations.add(loc);
+    for (const p of part.promos) {
+      const existing = promoMap.get(p.itemNumber);
+      if (existing) {
+        existing.qty += p.qty;
+        existing.amt += p.amt;
+        existing.netSales += p.netSales;
+        existing.checkCount += p.checkCount;
+        if (p.itemName) existing.itemName = p.itemName;
+      } else {
+        promoMap.set(p.itemNumber, { ...p });
+      }
+    }
+  }
+
+  return {
+    qty,
+    amt,
+    netSales,
+    checkCount,
+    activeDayCount,
+    locations,
+    promos: Array.from(promoMap.values()).sort((a, b) => b.amt - a.amt),
+  };
+}
+
+// ============================================================================
+// HOURLY QUERY HELPERS (SINGLE QUERY PER SOURCE; COMBINED SUMMED IN JS)
+// ============================================================================
+
+interface RawHourlyPromoRow {
+  hour: number;
+  itemNumber: string;
+  itemName: string;
+  qty: number;
+  amt: number;
+  netSales: number;
+  checkCount: number;
+}
+
+async function queryHourlyFromAgg(params: {
+  pool: sql.ConnectionPool;
+  dateFrom: string;
+  dateTo: string;
+  locationSelection: ResolvedLocationFilter;
+  allowedStores: string[] | undefined;
+  itemNumbers: string[];
+  hasCheckCount: boolean;
+}): Promise<RawHourlyPromoRow[]> {
+  const { pool, dateFrom, dateTo, locationSelection, allowedStores, itemNumbers, hasCheckCount } = params;
+  const request = pool
+    .request()
+    .input('dateFrom', sql.Date, dateFrom)
+    .input('dateTo', sql.Date, dateTo);
+
+  const locWhere = applyLocationFilterSql(request, locationSelection, allowedStores, 'h.locationname');
+  const promoWhere = applyPromoFilterSql(request, itemNumbers, '', 'h', {
+    itemCol: 'itemnumber',
+    nameCol: 'itemname',
+    numericItemNumber: false,
+  });
+
+  const res = await request.query(`
+    SELECT
+      h.hour_of_day AS hourOfDay,
+      h.itemnumber AS itemNumber,
+      MAX(h.itemname) AS itemName,
+      ISNULL(SUM(h.qty), 0) AS qty,
+      ISNULL(SUM(h.gross_amount), 0) AS amt,
+      ISNULL(SUM(h.net_sales), 0) AS netSales,
+      ${aggCheckCountSelect(hasCheckCount, 'h')} AS checkCount
+    FROM dbo.agg_hourly_menuitem h
+    WHERE h.majorgroup = 'Promotion'
+      AND h.businessdate BETWEEN @dateFrom AND @dateTo
+      ${locWhere}
+      ${promoWhere}
+    GROUP BY h.hour_of_day, h.itemnumber
+  `);
+
+  return res.recordset.map((r) => ({
+    hour: Number(r.hourOfDay),
+    itemNumber: String(r.itemNumber ?? '').trim(),
+    itemName: String(r.itemName ?? '').trim(),
+    qty: Number(r.qty ?? 0),
+    amt: Number(r.amt ?? 0),
+    netSales: Number(r.netSales ?? 0),
+    checkCount: Number(r.checkCount ?? 0),
+  }));
+}
+
+async function queryHourlyFromRaw(params: {
+  pool: sql.ConnectionPool;
+  ctx: RawPromoContext;
+  dateFrom: string;
+  dateTo: string;
+  locationSelection: ResolvedLocationFilter;
+  allowedStores: string[] | undefined;
+  itemNumbers: string[];
+}): Promise<RawHourlyPromoRow[]> {
+  const { pool, ctx, dateFrom, dateTo, locationSelection, allowedStores, itemNumbers } = params;
+  const request = pool
+    .request()
+    .input('dateFrom', sql.Date, dateFrom)
+    .input('dateTo', sql.Date, dateTo);
+
+  const locWhere = applyLocationFilterSql(request, locationSelection, allowedStores, 'd.locationname');
+  const promoWhere = applyPromoFilterSql(request, itemNumbers, '', 'd', {
+    itemCol: 'ITEMNUMBER',
+    nameCol: 'ITEMNAME',
+    numericItemNumber: ctx.dtsMeta.itemNumberIsNumeric,
+  });
+
+  const querySql = ctx.hasDirectMajor
+    ? `
+      SELECT
+        DATEPART(HOUR, d.TRANSDATETIME) AS hourOfDay,
+        LTRIM(RTRIM(CAST(d.ITEMNUMBER AS VARCHAR(50)))) AS itemNumber,
+        MAX(d.ITEMNAME) AS itemName,
+        ISNULL(SUM(d.LINECOUNT), 0) AS qty,
+        ISNULL(SUM(d.linetotal), 0) AS amt,
+        ISNULL(${ctx.netSalesExpr}, 0) AS netSales,
+        ${ctx.checkCountExpr} AS checkCount
+      FROM dbo.dts_details d
+      WHERE d.[${ctx.dtsMeta.majorCol!}] = 'Promotion'
+        AND d.TRANSACTIONTYPE = 'Item Sale'
+        AND d.businessdate BETWEEN @dateFrom AND @dateTo
+        AND d.TRANSDATETIME IS NOT NULL
+        ${locWhere}
+        ${promoWhere}
+      GROUP BY DATEPART(HOUR, d.TRANSDATETIME), d.ITEMNUMBER
+    `
+    : `
+      ;WITH RawHourItem AS (
+        SELECT
+          DATEPART(HOUR, d.TRANSDATETIME) AS hourOfDay,
+          LTRIM(RTRIM(CAST(d.ITEMNUMBER AS VARCHAR(50)))) AS itemNumber,
+          MAX(d.ITEMNAME) AS itemName,
+          ISNULL(SUM(d.LINECOUNT), 0) AS qty,
+          ISNULL(SUM(d.linetotal), 0) AS amt,
+          ISNULL(${ctx.netSalesExpr}, 0) AS netSales,
+          ${ctx.checkCountExpr} AS checkCount
+        FROM dbo.dts_details d
+        WHERE d.TRANSACTIONTYPE = 'Item Sale'
+          AND d.businessdate BETWEEN @dateFrom AND @dateTo
+          AND d.TRANSDATETIME IS NOT NULL
+          ${locWhere}
+          ${promoWhere}
+        GROUP BY DATEPART(HOUR, d.TRANSDATETIME), d.ITEMNUMBER
+      ),
+      ${buildObjLookupCte(ctx.objMeta)}
+      SELECT r.*
+      FROM RawHourItem r
+      INNER JOIN ObjLookup o ON o.itemnumber = r.itemNumber
+      WHERE o.majorgroup = 'Promotion'
+    `;
+
+  const res = await request.query(querySql);
+  return res.recordset.map((r) => ({
+    hour: Number(r.hourOfDay),
+    itemNumber: String(r.itemNumber ?? '').trim(),
+    itemName: String(r.itemName ?? '').trim(),
+    qty: Number(r.qty ?? 0),
+    amt: Number(r.amt ?? 0),
+    netSales: Number(r.netSales ?? 0),
+    checkCount: Number(r.checkCount ?? 0),
+  }));
+}
+
+// ============================================================================
+// ROUTES
+// ============================================================================
+
 /**
  * GET /api/reports/promotions/stores
  * Returns all active physical store locations (IsActive = 1 AND access = 'Store')
@@ -247,7 +1018,6 @@ promotionsRouter.get('/stores', listScopedStoresHandler);
 /**
  * GET /api/reports/promotions/catalog
  * Queries dbo.dts_object WHERE majorgroup = 'Promotion'
- * so the user can filter by promotion name/item before or after generating the report.
  */
 promotionsRouter.get('/catalog', async (_req, res) => {
   try {
@@ -260,7 +1030,7 @@ promotionsRouter.get('/catalog', async (_req, res) => {
     const [result, tagsByItem] = await Promise.all([
       pool.request().query(`
         SELECT DISTINCT
-          CAST([${objMeta.itemNumCol}] AS VARCHAR(50)) AS itemNumber,
+          LTRIM(RTRIM(CAST([${objMeta.itemNumCol}] AS VARCHAR(50)))) AS itemNumber,
           [${objMeta.itemNameCol}] AS itemName,
           [${objMeta.majorCol}] AS majorGroup,
           ${familySelect}
@@ -290,18 +1060,14 @@ promotionsRouter.get('/catalog', async (_req, res) => {
 
     res.json({ promotions: catalog });
   } catch (error) {
-    console.error('Error fetching promotion catalog from dts_object:', error);
-    res.status(500).json({
-      error: `Failed to retrieve promotion catalog from dts_object: ${(error as Error).message}`,
-    });
+    handlePromotionsError(res, 'Promotion catalog', error);
   }
 });
 
 /**
  * POST /api/reports/promotions/summary
- * Queries dbo.dts_details for all Promotion items (MAJORGROUPNAME = 'Promotion', TRANSACTIONTYPE = 'Item Sale')
- * Supports single store or ALL stores ('ALL'), multi-select itemNumbers[] (or legacy itemNumber/promoName),
- * and business date range.
+ * Powered by dbo.agg_daily_menuitem (with hybrid / raw fallback + 31-day ALL STORES guardrail).
+ * Uses a single GROUPING SETS query per data source instead of scanning twice.
  */
 promotionsRouter.post('/summary', async (req: AuthenticatedRequest, res) => {
   const { dateFrom, dateTo, promoName } = req.body ?? {};
@@ -312,13 +1078,9 @@ promotionsRouter.post('/summary', async (req: AuthenticatedRequest, res) => {
     return;
   }
 
-  if (!dateFrom || !dateTo) {
-    res.status(400).json({ error: 'Date From and Date To are required.' });
-    return;
-  }
-
-  if (String(dateTo) < String(dateFrom)) {
-    res.status(400).json({ error: 'Date To cannot be earlier than Date From.' });
+  const dates = validateIsoDateRange(dateFrom, dateTo);
+  if (!dates.ok) {
+    res.status(400).json({ error: dates.error });
     return;
   }
 
@@ -330,119 +1092,76 @@ promotionsRouter.post('/summary', async (req: AuthenticatedRequest, res) => {
 
   try {
     const pool = await getPool();
-    const meta = await resolveDtsDetailsMeta(pool);
+    const coverage = await getAggMenuItemCoverage(pool);
+    const plan = resolveQueryPlan(dates.dateFrom, dates.dateTo, coverage.daily);
 
-    const hasDirectMajor = Boolean(meta.majorCol);
-    const hasDirectFamily = Boolean(meta.familyCol);
-    const needsObjectJoin = !hasDirectMajor || !hasDirectFamily;
-
-    const majorExpr = hasDirectMajor ? `d.[${meta.majorCol}]` : `o.majorgroup`;
-    const familyExpr = hasDirectFamily ? `d.[${meta.familyCol}]` : `o.familygroup`;
-    const joinClause = needsObjectJoin
-      ? `LEFT JOIN dbo.dts_object o ON CAST(d.ITEMNUMBER AS VARCHAR(50)) = CAST(o.itemnumber AS VARCHAR(50))`
-      : '';
-
-    const checkCountExpr = meta.hasGuestCheckId
-      ? `COUNT(DISTINCT d.GUESTCHECKID)`
-      : meta.hasFcrInvNum
-      ? `COUNT(DISTINCT d.FCRINVNUM)`
-      : `COUNT(*)`;
-
-    const netSalesExpr = meta.hasNetSales
-      ? `SUM(ISNULL(d.netsales, d.linetotal))`
-      : `SUM(d.linetotal)`;
-
-    const summaryReq = pool
-      .request()
-      .input('dateFrom', sql.Date, dateFrom)
-      .input('dateTo', sql.Date, dateTo);
-
-    const trendReq = pool
-      .request()
-      .input('dateFrom', sql.Date, dateFrom)
-      .input('dateTo', sql.Date, dateTo);
-
-    const summaryLocationWhere = applyLocationFilterSql(
-      summaryReq,
+    const guardrailError = checkRawAllStoresGuardrail(
+      plan,
       locationSelection,
-      req.allowedStoreNames,
-      'd.locationname'
+      'dbo.agg_daily_menuitem',
+      coverage.daily,
     );
-    const trendLocationWhere = applyLocationFilterSql(
-      trendReq,
-      locationSelection,
-      req.allowedStoreNames,
-      'd.locationname'
-    );
+    if (guardrailError) {
+      res.status(400).json({ error: guardrailError });
+      return;
+    }
 
-    const summaryPromoWhere = applyPromoFilterSql(summaryReq, itemNumbers, trimmedPromoName, 'd');
-    const trendPromoWhere = applyPromoFilterSql(trendReq, itemNumbers, trimmedPromoName, 'd');
+    const parts: SummaryResultSet[] = [];
+    if (plan.mode === 'aggregate' && plan.aggFrom && plan.aggTo) {
+      parts.push(
+        await querySummaryFromAgg({
+          pool,
+          dateFrom: plan.aggFrom,
+          dateTo: plan.aggTo,
+          locationSelection,
+          allowedStores: req.allowedStoreNames,
+          itemNumbers,
+          promoName: trimmedPromoName,
+          hasCheckCount: coverage.dailyHasCheckCount,
+        }),
+      );
+    } else if (plan.mode === 'hybrid' && plan.aggFrom && plan.aggTo && plan.rawFrom && plan.rawTo) {
+      const ctx = await buildRawPromoContext(pool);
+      const [aggPart, rawPart] = await Promise.all([
+        querySummaryFromAgg({
+          pool,
+          dateFrom: plan.aggFrom,
+          dateTo: plan.aggTo,
+          locationSelection,
+          allowedStores: req.allowedStoreNames,
+          itemNumbers,
+          promoName: trimmedPromoName,
+          hasCheckCount: coverage.dailyHasCheckCount,
+        }),
+        querySummaryFromRaw({
+          pool,
+          ctx,
+          dateFrom: plan.rawFrom,
+          dateTo: plan.rawTo,
+          locationSelection,
+          allowedStores: req.allowedStoreNames,
+          itemNumbers,
+          promoName: trimmedPromoName,
+        }),
+      ]);
+      parts.push(aggPart, rawPart);
+    } else {
+      const ctx = await buildRawPromoContext(pool);
+      parts.push(
+        await querySummaryFromRaw({
+          pool,
+          ctx,
+          dateFrom: dates.dateFrom,
+          dateTo: dates.dateTo,
+          locationSelection,
+          allowedStores: req.allowedStoreNames,
+          itemNumbers,
+          promoName: trimmedPromoName,
+        }),
+      );
+    }
 
-    const [summaryRes, trendRes] = await Promise.all([
-      summaryReq.query(`
-        SELECT
-          d.locationname AS locationName,
-          d.Itemnumber AS itemNumber,
-          d.ITEMNAME AS itemName,
-          ${familyExpr} AS familyGroup,
-          SUM(d.LINECOUNT) AS qty,
-          SUM(d.linetotal) AS amt,
-          ${netSalesExpr} AS netSales,
-          ${checkCountExpr} AS checkCount
-        FROM dbo.dts_details d
-        ${joinClause}
-        WHERE ${majorExpr} = 'Promotion'
-          AND d.TRANSACTIONTYPE = 'Item Sale'
-          AND d.businessdate BETWEEN @dateFrom AND @dateTo
-          ${summaryLocationWhere}
-          ${summaryPromoWhere}
-        GROUP BY
-          d.locationname,
-          d.Itemnumber,
-          d.ITEMNAME,
-          ${familyExpr}
-        ORDER BY
-          SUM(d.linetotal) DESC,
-          SUM(d.LINECOUNT) DESC,
-          d.locationname ASC
-      `),
-      trendReq.query(`
-        SELECT
-          d.businessdate AS businessDate,
-          SUM(d.LINECOUNT) AS qty,
-          SUM(d.linetotal) AS amt,
-          ${netSalesExpr} AS netSales,
-          ${checkCountExpr} AS checkCount
-        FROM dbo.dts_details d
-        ${joinClause}
-        WHERE ${majorExpr} = 'Promotion'
-          AND d.TRANSACTIONTYPE = 'Item Sale'
-          AND d.businessdate BETWEEN @dateFrom AND @dateTo
-          ${trendLocationWhere}
-          ${trendPromoWhere}
-        GROUP BY d.businessdate
-        ORDER BY d.businessdate ASC
-      `),
-    ]);
-
-    const rows = summaryRes.recordset.map((r) => ({
-      locationName: String(r.locationName ?? '').trim(),
-      itemNumber: String(r.itemNumber ?? '').trim(),
-      itemName: String(r.itemName ?? '').trim(),
-      familyGroup: String(r.familyGroup ?? '').trim() || 'Promotion',
-      qty: Number(r.qty ?? 0),
-      amt: Number(r.amt ?? 0),
-      netSales: Number(r.netSales ?? 0),
-      checkCount: Number(r.checkCount ?? 0),
-    }));
-
-    const dailyTrend = trendRes.recordset.map((r) => ({
-      businessDate: formatDateOnly(r.businessDate),
-      qty: Number(r.qty ?? 0),
-      amt: Number(r.amt ?? 0),
-      netSales: Number(r.netSales ?? 0),
-      checkCount: Number(r.checkCount ?? 0),
-    }));
+    const { rows, dailyTrend } = mergeSummaryResults(parts);
 
     const storeSet = new Set<string>();
     const promoSet = new Set<string>();
@@ -464,8 +1183,8 @@ promotionsRouter.post('/summary', async (req: AuthenticatedRequest, res) => {
       filters: {
         locationName: locationSelection.locationLabel,
         locationNames: locationSelection.selectedLocations,
-        dateFrom,
-        dateTo,
+        dateFrom: dates.dateFrom,
+        dateTo: dates.dateTo,
         itemNumbers,
         itemNumber: itemNumbers.length === 1 ? itemNumbers[0] : null,
         promoName: trimmedPromoName || null,
@@ -482,18 +1201,14 @@ promotionsRouter.post('/summary', async (req: AuthenticatedRequest, res) => {
       dailyTrend,
     });
   } catch (error) {
-    console.error('Error fetching Promotions summary:', error);
-    res.status(500).json({
-      error: `Failed to retrieve Promotion summary: ${(error as Error).message}`,
-    });
+    handlePromotionsError(res, 'Promotion summary', error);
   }
 });
 
 /**
  * POST /api/reports/promotions/yoy-comparison
- * Same-Period Year-over-Year comparison across the last 2, 3, or 5 years.
- * Runs independent tightly indexed `businessdate BETWEEN` slices per year in parallel
- * to avoid full scans against ~200M-row dbo.dts_details.
+ * Same-Period Year-over-Year comparison across 2, 3, or 5 years (or custom periods).
+ * Uses dbo.agg_daily_menuitem with a single GROUPING SETS query per slice.
  */
 promotionsRouter.post('/yoy-comparison', async (req: AuthenticatedRequest, res) => {
   const { dateFrom, dateTo, yearsBack, customPeriods } = req.body ?? {};
@@ -504,24 +1219,24 @@ promotionsRouter.post('/yoy-comparison', async (req: AuthenticatedRequest, res) 
     return;
   }
 
-  const fromStr = String(dateFrom ?? '').trim();
-  const toStr = String(dateTo ?? '').trim();
-  if (!ISO_DATE_RE.test(fromStr) || !ISO_DATE_RE.test(toStr)) {
-    res.status(400).json({ error: 'Valid Date From and Date To (YYYY-MM-DD) are required.' });
+  const dates = validateIsoDateRange(dateFrom, dateTo);
+  if (!dates.ok) {
+    res.status(400).json({ error: dates.error });
     return;
   }
-
-  if (toStr < fromStr) {
-    res.status(400).json({ error: 'Date To cannot be earlier than Date From.' });
-    return;
-  }
+  const { dateFrom: fromStr, dateTo: toStr } = dates;
 
   const parsedYears = Number(yearsBack);
   const clampedYears = parsedYears === 2 || parsedYears === 5 ? parsedYears : 3;
   const itemNumbers = parsePromoItemNumbers(req.body);
 
-  // Build comparison slices: either custom per-year periods or auto-shifted same calendar dates
-  type YoYSliceDef = { year: number; periodLabel: string; dateFrom: string; dateTo: string; dayCount: number };
+  type YoYSliceDef = {
+    year: number;
+    periodLabel: string;
+    dateFrom: string;
+    dateTo: string;
+    dayCount: number;
+  };
   let slices: YoYSliceDef[] = [];
   let periodMode: 'same-dates' | 'custom' = 'same-dates';
   let overlapWarning: string | null = null;
@@ -534,18 +1249,14 @@ promotionsRouter.post('/yoy-comparison', async (req: AuthenticatedRequest, res) 
     const usedYears = new Set<number>();
     for (let idx = 0; idx < customPeriods.length; idx++) {
       const entry = customPeriods[idx] as Record<string, unknown> | null;
-      const pFrom = String(entry?.dateFrom ?? '').trim();
-      const pTo = String(entry?.dateTo ?? '').trim();
-      if (!ISO_DATE_RE.test(pFrom) || !ISO_DATE_RE.test(pTo)) {
-        res.status(400).json({ error: `Custom period #${idx + 1} requires valid YYYY-MM-DD dates.` });
+      const pDates = validateIsoDateRange(entry?.dateFrom, entry?.dateTo);
+      if (!pDates.ok) {
+        res.status(400).json({ error: `Custom period #${idx + 1}: ${pDates.error}` });
         return;
       }
-      if (pTo < pFrom) {
-        res.status(400).json({ error: `Custom period #${idx + 1}: Date To cannot be earlier than Date From.` });
-        return;
-      }
-      const rawYear = Number(entry?.year ?? pTo.slice(0, 4));
-      let uniqueYear = Number.isInteger(rawYear) && rawYear > 1900 ? rawYear : Number(pTo.slice(0, 4));
+      const rawYear = Number(entry?.year ?? pDates.dateTo.slice(0, 4));
+      let uniqueYear =
+        Number.isInteger(rawYear) && rawYear > 1900 ? rawYear : Number(pDates.dateTo.slice(0, 4));
       while (usedYears.has(uniqueYear)) {
         uniqueYear += 10000;
       }
@@ -553,20 +1264,18 @@ promotionsRouter.post('/yoy-comparison', async (req: AuthenticatedRequest, res) 
       const customLabel =
         typeof entry?.periodLabel === 'string' && entry.periodLabel.trim()
           ? entry.periodLabel.trim().slice(0, 30)
-          : String(pTo.slice(0, 4));
+          : String(pDates.dateTo.slice(0, 4));
       slices.push({
         year: uniqueYear,
         periodLabel: customLabel,
-        dateFrom: pFrom,
-        dateTo: pTo,
-        dayCount: daysBetweenIso(pFrom, pTo) + 1,
+        dateFrom: pDates.dateFrom,
+        dateTo: pDates.dateTo,
+        dayCount: daysBetweenIso(pDates.dateFrom, pDates.dateTo) + 1,
       });
     }
-    // Sort chronologically (oldest -> latest)
     slices.sort((a, b) => a.dateFrom.localeCompare(b.dateFrom) || a.dateTo.localeCompare(b.dateTo));
     periodMode = 'custom';
 
-    // Check if adjacent custom windows overlap
     for (let i = 1; i < slices.length; i++) {
       if (slices[i]!.dateFrom <= slices[i - 1]!.dateTo) {
         overlapWarning = 'Two or more custom comparison periods overlap.';
@@ -595,123 +1304,112 @@ promotionsRouter.post('/yoy-comparison', async (req: AuthenticatedRequest, res) 
 
   try {
     const pool = await getPool();
-    const meta = await resolveDtsDetailsMeta(pool);
+    const coverage = await getAggMenuItemCoverage(pool);
 
-    const hasDirectMajor = Boolean(meta.majorCol);
-    const majorExpr = hasDirectMajor ? `d.[${meta.majorCol}]` : `o.majorgroup`;
-    const joinClause = !hasDirectMajor
-      ? `LEFT JOIN dbo.dts_object o ON CAST(d.ITEMNUMBER AS VARCHAR(50)) = CAST(o.itemnumber AS VARCHAR(50))`
-      : '';
+    const plannedSlices: Array<{ slice: YoYSliceDef; plan: QueryPlan }> = [];
+    for (const slice of slices) {
+      const plan = resolveQueryPlan(slice.dateFrom, slice.dateTo, coverage.daily);
+      const guardrailError = checkRawAllStoresGuardrail(
+        plan,
+        locationSelection,
+        'dbo.agg_daily_menuitem',
+        coverage.daily,
+      );
+      if (guardrailError) {
+        res.status(400).json({ error: guardrailError });
+        return;
+      }
+      plannedSlices.push({ slice, plan });
+    }
 
-    const checkCountExpr = meta.hasGuestCheckId
-      ? `COUNT(DISTINCT d.GUESTCHECKID)`
-      : meta.hasFcrInvNum
-      ? `COUNT(DISTINCT d.FCRINVNUM)`
-      : `COUNT(*)`;
+    const needsRaw = plannedSlices.some(({ plan }) => plan.mode !== 'aggregate');
+    const rawCtx = needsRaw ? await buildRawPromoContext(pool) : null;
 
-    const netSalesExpr = meta.hasNetSales
-      ? `SUM(ISNULL(d.netsales, d.linetotal))`
-      : `SUM(d.linetotal)`;
-
-    const sliceResults = await Promise.all(
-      slices.map(async (slice) => {
-        const generalReq = pool
-          .request()
-          .input('dateFrom', sql.Date, slice.dateFrom)
-          .input('dateTo', sql.Date, slice.dateTo);
-
-        const promoReq = pool
-          .request()
-          .input('dateFrom', sql.Date, slice.dateFrom)
-          .input('dateTo', sql.Date, slice.dateTo);
-
-        const generalLocWhere = applyLocationFilterSql(
-          generalReq,
-          locationSelection,
-          req.allowedStoreNames,
-          'd.locationname'
+    const executeSlice = async ({ slice, plan }: { slice: YoYSliceDef; plan: QueryPlan }) => {
+      const parts: YoYSlicePart[] = [];
+      if (plan.mode === 'aggregate' && plan.aggFrom && plan.aggTo) {
+        parts.push(
+          await queryYoYSliceFromAgg({
+            pool,
+            dateFrom: plan.aggFrom,
+            dateTo: plan.aggTo,
+            locationSelection,
+            allowedStores: req.allowedStoreNames,
+            itemNumbers,
+            hasCheckCount: coverage.dailyHasCheckCount,
+          }),
         );
-        const promoLocWhere = applyLocationFilterSql(
-          promoReq,
-          locationSelection,
-          req.allowedStoreNames,
-          'd.locationname'
-        );
-
-        const generalPromoWhere = applyPromoFilterSql(generalReq, itemNumbers, '', 'd');
-        const promoFilterWhere = applyPromoFilterSql(promoReq, itemNumbers, '', 'd');
-
-        const [generalRes, promoRes] = await Promise.all([
-          generalReq.query(`
-            SELECT
-              ISNULL(SUM(d.LINECOUNT), 0) AS qty,
-              ISNULL(SUM(d.linetotal), 0) AS amt,
-              ISNULL(${netSalesExpr}, 0) AS netSales,
-              ${checkCountExpr} AS checkCount,
-              COUNT(DISTINCT d.locationname) AS activeStoreCount,
-              COUNT(DISTINCT CAST(d.Itemnumber AS VARCHAR(50))) AS uniquePromoCount,
-              COUNT(DISTINCT d.businessdate) AS activeDayCount
-            FROM dbo.dts_details d
-            ${joinClause}
-            WHERE ${majorExpr} = 'Promotion'
-              AND d.TRANSACTIONTYPE = 'Item Sale'
-              AND d.businessdate BETWEEN @dateFrom AND @dateTo
-              ${generalLocWhere}
-              ${generalPromoWhere}
-          `),
-          promoReq.query(`
-            SELECT
-              CAST(d.Itemnumber AS VARCHAR(50)) AS itemNumber,
-              MAX(d.ITEMNAME) AS itemName,
-              ISNULL(SUM(d.LINECOUNT), 0) AS qty,
-              ISNULL(SUM(d.linetotal), 0) AS amt,
-              ISNULL(${netSalesExpr}, 0) AS netSales,
-              ${checkCountExpr} AS checkCount
-            FROM dbo.dts_details d
-            ${joinClause}
-            WHERE ${majorExpr} = 'Promotion'
-              AND d.TRANSACTIONTYPE = 'Item Sale'
-              AND d.businessdate BETWEEN @dateFrom AND @dateTo
-              ${promoLocWhere}
-              ${promoFilterWhere}
-            GROUP BY CAST(d.Itemnumber AS VARCHAR(50))
-            ORDER BY SUM(d.linetotal) DESC
-          `),
+      } else if (plan.mode === 'hybrid' && plan.aggFrom && plan.aggTo && plan.rawFrom && plan.rawTo) {
+        const [aggPart, rawPart] = await Promise.all([
+          queryYoYSliceFromAgg({
+            pool,
+            dateFrom: plan.aggFrom,
+            dateTo: plan.aggTo,
+            locationSelection,
+            allowedStores: req.allowedStoreNames,
+            itemNumbers,
+            hasCheckCount: coverage.dailyHasCheckCount,
+          }),
+          queryYoYSliceFromRaw({
+            pool,
+            ctx: rawCtx!,
+            dateFrom: plan.rawFrom,
+            dateTo: plan.rawTo,
+            locationSelection,
+            allowedStores: req.allowedStoreNames,
+            itemNumbers,
+          }),
         ]);
-
-        const g = generalRes.recordset[0] ?? {};
-        const qty = Number(g.qty ?? 0);
-        const amt = Number(g.amt ?? 0);
-        const activeDayCount = Number(g.activeDayCount ?? 0);
-        const divisorDays = Math.max(slice.dayCount, 1);
-        return {
-          summary: {
-            year: slice.year,
-            periodLabel: slice.periodLabel,
+        parts.push(aggPart, rawPart);
+      } else {
+        parts.push(
+          await queryYoYSliceFromRaw({
+            pool,
+            ctx: rawCtx!,
             dateFrom: slice.dateFrom,
             dateTo: slice.dateTo,
-            dayCount: slice.dayCount,
-            activeDayCount,
-            qty,
-            amt,
-            avgDailyAmt: amt / divisorDays,
-            avgDailyQty: qty / divisorDays,
-            netSales: Number(g.netSales ?? 0),
-            checkCount: Number(g.checkCount ?? 0),
-            activeStoreCount: Number(g.activeStoreCount ?? 0),
-            uniquePromoCount: Number(g.uniquePromoCount ?? 0),
+            locationSelection,
+            allowedStores: req.allowedStoreNames,
+            itemNumbers,
+          }),
+        );
+      }
+
+      const merged = parts.length === 1 ? parts[0]! : mergeYoYSliceParts(parts);
+      const divisorDays = Math.max(slice.dayCount, 1);
+
+      return {
+        summary: {
+          year: slice.year,
+          periodLabel: slice.periodLabel,
+          dateFrom: slice.dateFrom,
+          dateTo: slice.dateTo,
+          dayCount: slice.dayCount,
+          activeDayCount: merged.activeDayCount,
+          qty: merged.qty,
+          amt: merged.amt,
+          avgDailyAmt: merged.amt / divisorDays,
+          avgDailyQty: merged.qty / divisorDays,
+          netSales: merged.netSales,
+          checkCount: merged.checkCount,
+          activeStoreCount: merged.locations.size,
+          uniquePromoCount: merged.promos.length,
+        },
+        promos: merged.promos,
+      };
+    };
+
+    // Run aggregate slices concurrently; serialize when any slice hits raw dts_details to protect the 15-connection pool
+    const sliceResults = needsRaw
+      ? await plannedSlices.reduce<Promise<Array<Awaited<ReturnType<typeof executeSlice>>>>>(
+          async (accPromise, item) => {
+            const acc = await accPromise;
+            acc.push(await executeSlice(item));
+            return acc;
           },
-          promos: promoRes.recordset.map((r) => ({
-            itemNumber: String(r.itemNumber ?? '').trim(),
-            itemName: String(r.itemName ?? '').trim(),
-            qty: Number(r.qty ?? 0),
-            amt: Number(r.amt ?? 0),
-            netSales: Number(r.netSales ?? 0),
-            checkCount: Number(r.checkCount ?? 0),
-          })),
-        };
-      })
-    );
+          Promise.resolve([]),
+        )
+      : await Promise.all(plannedSlices.map(executeSlice));
 
     const years = sliceResults.map((s) => s.summary);
     const latestYear = years[years.length - 1]?.year ?? Number(toStr.slice(0, 4));
@@ -741,7 +1439,6 @@ promotionsRouter.post('/yoy-comparison', async (req: AuthenticatedRequest, res) 
           };
           promoMap.set(p.itemNumber, entry);
         }
-        // Prefer latest non-empty itemName
         if (p.itemName) {
           entry.itemName = p.itemName;
         }
@@ -791,7 +1488,7 @@ promotionsRouter.post('/yoy-comparison', async (req: AuthenticatedRequest, res) 
         (a, b) =>
           b.latestAmt - a.latestAmt ||
           b.totalAmtAllYears - a.totalAmtAllYears ||
-          a.itemName.localeCompare(b.itemName)
+          a.itemName.localeCompare(b.itemName),
       );
 
     res.json({
@@ -809,17 +1506,14 @@ promotionsRouter.post('/yoy-comparison', async (req: AuthenticatedRequest, res) 
       overlapWarning,
     });
   } catch (error) {
-    console.error('Error fetching Promotions Year-by-Year comparison:', error);
-    res.status(500).json({
-      error: `Failed to retrieve Promotion year-over-year comparison: ${(error as Error).message}`,
-    });
+    handlePromotionsError(res, 'Promotion year-over-year comparison', error);
   }
 });
 
 /**
  * POST /api/reports/promotions/yoy-detect-dates
- * Searches ±45 days around each prior year's shifted period (scoped to selected store(s) and promo SKU(s))
- * to suggest actual promo run dates when launch dates shift year-to-year (e.g. Mar 14-15 vs Mar 20-21).
+ * Searches ±45 days around each prior year's shifted period using dbo.agg_daily_menuitem
+ * (with hybrid/raw fallback + 31-day ALL STORES guardrail).
  */
 promotionsRouter.post('/yoy-detect-dates', async (req: AuthenticatedRequest, res) => {
   const { dateFrom, dateTo, yearsBack } = req.body ?? {};
@@ -830,12 +1524,12 @@ promotionsRouter.post('/yoy-detect-dates', async (req: AuthenticatedRequest, res
     return;
   }
 
-  const fromStr = String(dateFrom ?? '').trim();
-  const toStr = String(dateTo ?? '').trim();
-  if (!ISO_DATE_RE.test(fromStr) || !ISO_DATE_RE.test(toStr) || toStr < fromStr) {
-    res.status(400).json({ error: 'Valid Date From and Date To (YYYY-MM-DD) are required.' });
+  const dates = validateIsoDateRange(dateFrom, dateTo);
+  if (!dates.ok) {
+    res.status(400).json({ error: dates.error });
     return;
   }
+  const { dateFrom: fromStr, dateTo: toStr } = dates;
 
   const parsedYears = Number(yearsBack);
   const clampedYears = parsedYears === 2 || parsedYears === 5 ? parsedYears : 3;
@@ -844,25 +1538,123 @@ promotionsRouter.post('/yoy-detect-dates', async (req: AuthenticatedRequest, res
 
   try {
     const pool = await getPool();
-    const meta = await resolveDtsDetailsMeta(pool);
-    const hasDirectMajor = Boolean(meta.majorCol);
-    const majorExpr = hasDirectMajor ? `d.[${meta.majorCol}]` : `o.majorgroup`;
-    const joinClause = !hasDirectMajor
-      ? `LEFT JOIN dbo.dts_object o ON CAST(d.ITEMNUMBER AS VARCHAR(50)) = CAST(o.itemnumber AS VARCHAR(50))`
-      : '';
+    const coverage = await getAggMenuItemCoverage(pool);
 
     const slices = Array.from({ length: clampedYears }, (_, idx) => {
       const delta = -(clampedYears - 1 - idx);
       const shiftedFrom = shiftIsoDateByYears(fromStr, delta);
       const shiftedTo = shiftIsoDateByYears(toStr, delta);
       const endYear = Number(shiftedTo.slice(0, 4));
-      return { delta, year: endYear, periodLabel: String(endYear), shiftedFrom, shiftedTo };
+      const winFrom = addDaysIso(shiftedFrom, -SEARCH_BUFFER_DAYS);
+      const winTo = addDaysIso(shiftedTo, SEARCH_BUFFER_DAYS);
+      const plan = delta === 0 ? null : resolveQueryPlan(winFrom, winTo, coverage.daily);
+      return { delta, year: endYear, periodLabel: String(endYear), shiftedFrom, shiftedTo, winFrom, winTo, plan };
     });
+
+    for (const s of slices) {
+      if (!s.plan) continue;
+      const guardrailError = checkRawAllStoresGuardrail(
+        s.plan,
+        locationSelection,
+        'dbo.agg_daily_menuitem',
+        coverage.daily,
+      );
+      if (guardrailError) {
+        res.status(400).json({ error: guardrailError });
+        return;
+      }
+    }
+
+    const needsRaw = slices.some((s) => s.plan && s.plan.mode !== 'aggregate');
+    const rawCtx = needsRaw ? await buildRawPromoContext(pool) : null;
+
+    const queryDateBoundsAgg = async (winFrom: string, winTo: string) => {
+      const reqObj = pool
+        .request()
+        .input('winFrom', sql.Date, winFrom)
+        .input('winTo', sql.Date, winTo);
+      const locWhere = applyLocationFilterSql(reqObj, locationSelection, req.allowedStoreNames, 'a.locationname');
+      const promoWhere = applyPromoFilterSql(reqObj, itemNumbers, '', 'a', {
+        itemCol: 'itemnumber',
+        nameCol: 'itemname',
+        numericItemNumber: false,
+      });
+      const r = await reqObj.query(`
+        SELECT
+          MIN(a.businessdate) AS minDate,
+          MAX(a.businessdate) AS maxDate,
+          COUNT(DISTINCT a.businessdate) AS activeDays
+        FROM dbo.agg_daily_menuitem a
+        WHERE a.majorgroup = 'Promotion'
+          AND a.businessdate BETWEEN @winFrom AND @winTo
+          ${locWhere}
+          ${promoWhere}
+      `);
+      const row = r.recordset[0] ?? {};
+      return {
+        minDate: row.minDate ? formatDateOnly(row.minDate) : '',
+        maxDate: row.maxDate ? formatDateOnly(row.maxDate) : '',
+        activeDays: Number(row.activeDays ?? 0),
+      };
+    };
+
+    const queryDateBoundsRaw = async (winFrom: string, winTo: string) => {
+      const ctx = rawCtx!;
+      const reqObj = pool
+        .request()
+        .input('winFrom', sql.Date, winFrom)
+        .input('winTo', sql.Date, winTo);
+      const locWhere = applyLocationFilterSql(reqObj, locationSelection, req.allowedStoreNames, 'd.locationname');
+      const promoWhere = applyPromoFilterSql(reqObj, itemNumbers, '', 'd', {
+        itemCol: 'ITEMNUMBER',
+        nameCol: 'ITEMNAME',
+        numericItemNumber: ctx.dtsMeta.itemNumberIsNumeric,
+      });
+      const querySql = ctx.hasDirectMajor
+        ? `
+          SELECT
+            MIN(d.businessdate) AS minDate,
+            MAX(d.businessdate) AS maxDate,
+            COUNT(DISTINCT d.businessdate) AS activeDays
+          FROM dbo.dts_details d
+          WHERE d.[${ctx.dtsMeta.majorCol!}] = 'Promotion'
+            AND d.TRANSACTIONTYPE = 'Item Sale'
+            AND d.businessdate BETWEEN @winFrom AND @winTo
+            ${locWhere}
+            ${promoWhere}
+        `
+        : `
+          ;WITH RawDates AS (
+            SELECT DISTINCT
+              d.businessdate,
+              LTRIM(RTRIM(CAST(d.ITEMNUMBER AS VARCHAR(50)))) AS itemNumber
+            FROM dbo.dts_details d
+            WHERE d.TRANSACTIONTYPE = 'Item Sale'
+              AND d.businessdate BETWEEN @winFrom AND @winTo
+              ${locWhere}
+              ${promoWhere}
+          ),
+          ${buildObjLookupCte(ctx.objMeta)}
+          SELECT
+            MIN(r.businessdate) AS minDate,
+            MAX(r.businessdate) AS maxDate,
+            COUNT(DISTINCT r.businessdate) AS activeDays
+          FROM RawDates r
+          INNER JOIN ObjLookup o ON o.itemnumber = r.itemNumber
+          WHERE o.majorgroup = 'Promotion'
+        `;
+      const r = await reqObj.query(querySql);
+      const row = r.recordset[0] ?? {};
+      return {
+        minDate: row.minDate ? formatDateOnly(row.minDate) : '',
+        maxDate: row.maxDate ? formatDateOnly(row.maxDate) : '',
+        activeDays: Number(row.activeDays ?? 0),
+      };
+    };
 
     const detected = await Promise.all(
       slices.map(async (slice) => {
-        // Keep the latest (current) slice anchored to the user's selected dates
-        if (slice.delta === 0) {
+        if (slice.delta === 0 || !slice.plan) {
           return {
             year: slice.year,
             periodLabel: slice.periodLabel,
@@ -875,42 +1667,33 @@ promotionsRouter.post('/yoy-detect-dates', async (req: AuthenticatedRequest, res
           };
         }
 
-        const winFrom = shiftIsoDateByDays(slice.shiftedFrom, -SEARCH_BUFFER_DAYS);
-        const winTo = shiftIsoDateByDays(slice.shiftedTo, SEARCH_BUFFER_DAYS);
+        let minDate = '';
+        let maxDate = '';
+        let activeDays = 0;
 
-        const detectReq = pool
-          .request()
-          .input('winFrom', sql.Date, winFrom)
-          .input('winTo', sql.Date, winTo);
+        if (slice.plan.mode === 'aggregate' && slice.plan.aggFrom && slice.plan.aggTo) {
+          ({ minDate, maxDate, activeDays } = await queryDateBoundsAgg(slice.plan.aggFrom, slice.plan.aggTo));
+        } else if (
+          slice.plan.mode === 'hybrid' &&
+          slice.plan.aggFrom &&
+          slice.plan.aggTo &&
+          slice.plan.rawFrom &&
+          slice.plan.rawTo
+        ) {
+          const [aggBounds, rawBounds] = await Promise.all([
+            queryDateBoundsAgg(slice.plan.aggFrom, slice.plan.aggTo),
+            queryDateBoundsRaw(slice.plan.rawFrom, slice.plan.rawTo),
+          ]);
+          const mins = [aggBounds.minDate, rawBounds.minDate].filter(Boolean).sort();
+          const maxs = [aggBounds.maxDate, rawBounds.maxDate].filter(Boolean).sort();
+          minDate = mins[0] ?? '';
+          maxDate = maxs[maxs.length - 1] ?? '';
+          activeDays = aggBounds.activeDays + rawBounds.activeDays;
+        } else {
+          ({ minDate, maxDate, activeDays } = await queryDateBoundsRaw(slice.winFrom, slice.winTo));
+        }
 
-        const locWhere = applyLocationFilterSql(
-          detectReq,
-          locationSelection,
-          req.allowedStoreNames,
-          'd.locationname'
-        );
-        const promoWhere = applyPromoFilterSql(detectReq, itemNumbers, '', 'd');
-
-        const detectRes = await detectReq.query(`
-          SELECT
-            MIN(d.businessdate) AS minDate,
-            MAX(d.businessdate) AS maxDate,
-            COUNT(DISTINCT d.businessdate) AS activeDays
-          FROM dbo.dts_details d
-          ${joinClause}
-          WHERE ${majorExpr} = 'Promotion'
-            AND d.TRANSACTIONTYPE = 'Item Sale'
-            AND d.businessdate BETWEEN @winFrom AND @winTo
-            ${locWhere}
-            ${promoWhere}
-        `);
-
-        const row = detectRes.recordset[0] ?? {};
-        const minDate = row.minDate ? formatDateOnly(row.minDate) : '';
-        const maxDate = row.maxDate ? formatDateOnly(row.maxDate) : '';
-        const activeDays = Number(row.activeDays ?? 0);
         const found = Boolean(minDate && maxDate && activeDays > 0);
-
         return {
           year: slice.year,
           periodLabel: slice.periodLabel,
@@ -921,7 +1704,7 @@ promotionsRouter.post('/yoy-detect-dates', async (req: AuthenticatedRequest, res
           activeDays,
           found,
         };
-      })
+      }),
     );
 
     res.json({
@@ -929,17 +1712,14 @@ promotionsRouter.post('/yoy-detect-dates', async (req: AuthenticatedRequest, res
       periods: detected,
     });
   } catch (error) {
-    console.error('Error auto-detecting prior promo run dates:', error);
-    res.status(500).json({
-      error: `Failed to auto-detect promo run dates: ${(error as Error).message}`,
-    });
+    handlePromotionsError(res, 'auto-detected promo run dates', error);
   }
 });
 
 /**
  * POST /api/reports/promotions/hourly
- * Hourly distribution (00..23 via DATEPART(HOUR, TRANSDATETIME)) for selected promos,
- * returning both Combined totals and per-promo series for instant client-side isolation.
+ * Powered by dbo.agg_hourly_menuitem (with hybrid/raw fallback + 31-day ALL STORES guardrail).
+ * Executes ONE query grouped by (hour, itemnumber) and derives combined hourly totals in JS.
  */
 promotionsRouter.post('/hourly', async (req: AuthenticatedRequest, res) => {
   const { dateFrom, dateTo } = req.body ?? {};
@@ -950,139 +1730,155 @@ promotionsRouter.post('/hourly', async (req: AuthenticatedRequest, res) => {
     return;
   }
 
-  const fromStr = String(dateFrom ?? '').trim();
-  const toStr = String(dateTo ?? '').trim();
-  if (!ISO_DATE_RE.test(fromStr) || !ISO_DATE_RE.test(toStr)) {
-    res.status(400).json({ error: 'Valid Date From and Date To (YYYY-MM-DD) are required.' });
+  const dates = validateIsoDateRange(dateFrom, dateTo);
+  if (!dates.ok) {
+    res.status(400).json({ error: dates.error });
     return;
   }
-
-  if (toStr < fromStr) {
-    res.status(400).json({ error: 'Date To cannot be earlier than Date From.' });
-    return;
-  }
+  const { dateFrom: fromStr, dateTo: toStr } = dates;
 
   const itemNumbers = parsePromoItemNumbers(req.body);
 
   try {
     const pool = await getPool();
-    const meta = await resolveDtsDetailsMeta(pool);
+    const coverage = await getAggMenuItemCoverage(pool);
+    const plan = resolveQueryPlan(fromStr, toStr, coverage.hourly);
 
-    if (!meta.hasTransDatetime) {
-      res.json({
-        supported: false,
-        reason: 'Transaction timestamp (TRANSDATETIME) is not available in dbo.dts_details.',
-        filters: {
-          locationName: locationSelection.locationLabel,
-          locationNames: locationSelection.selectedLocations,
-          dateFrom: fromStr,
-          dateTo: toStr,
-          itemNumbers,
-        },
-        hourly: [],
-        byPromo: [],
-      });
+    const guardrailError = checkRawAllStoresGuardrail(
+      plan,
+      locationSelection,
+      'dbo.agg_hourly_menuitem',
+      coverage.hourly,
+    );
+    if (guardrailError) {
+      res.status(400).json({ error: guardrailError });
       return;
     }
 
-    const hasDirectMajor = Boolean(meta.majorCol);
-    const majorExpr = hasDirectMajor ? `d.[${meta.majorCol}]` : `o.majorgroup`;
-    const joinClause = !hasDirectMajor
-      ? `LEFT JOIN dbo.dts_object o ON CAST(d.ITEMNUMBER AS VARCHAR(50)) = CAST(o.itemnumber AS VARCHAR(50))`
-      : '';
+    let rawCtx: RawPromoContext | null = null;
+    if (plan.mode !== 'aggregate') {
+      rawCtx = await buildRawPromoContext(pool);
+      if (!rawCtx.dtsMeta.hasTransDatetime) {
+        res.json({
+          supported: false,
+          reason: 'Transaction timestamp (TRANSDATETIME) is not available in dbo.dts_details.',
+          filters: {
+            locationName: locationSelection.locationLabel,
+            locationNames: locationSelection.selectedLocations,
+            dateFrom: fromStr,
+            dateTo: toStr,
+            itemNumbers,
+          },
+          hourly: [],
+          byPromo: [],
+        });
+        return;
+      }
+    }
 
-    const checkCountExpr = meta.hasGuestCheckId
-      ? `COUNT(DISTINCT d.GUESTCHECKID)`
-      : meta.hasFcrInvNum
-      ? `COUNT(DISTINCT d.FCRINVNUM)`
-      : `COUNT(*)`;
+    let rawRows: RawHourlyPromoRow[] = [];
+    if (plan.mode === 'aggregate' && plan.aggFrom && plan.aggTo) {
+      rawRows = await queryHourlyFromAgg({
+        pool,
+        dateFrom: plan.aggFrom,
+        dateTo: plan.aggTo,
+        locationSelection,
+        allowedStores: req.allowedStoreNames,
+        itemNumbers,
+        hasCheckCount: coverage.hourlyHasCheckCount,
+      });
+    } else if (plan.mode === 'hybrid' && plan.aggFrom && plan.aggTo && plan.rawFrom && plan.rawTo) {
+      const [aggRows, tailRows] = await Promise.all([
+        queryHourlyFromAgg({
+          pool,
+          dateFrom: plan.aggFrom,
+          dateTo: plan.aggTo,
+          locationSelection,
+          allowedStores: req.allowedStoreNames,
+          itemNumbers,
+          hasCheckCount: coverage.hourlyHasCheckCount,
+        }),
+        queryHourlyFromRaw({
+          pool,
+          ctx: rawCtx!,
+          dateFrom: plan.rawFrom,
+          dateTo: plan.rawTo,
+          locationSelection,
+          allowedStores: req.allowedStoreNames,
+          itemNumbers,
+        }),
+      ]);
+      rawRows = [...aggRows, ...tailRows];
+    } else {
+      rawRows = await queryHourlyFromRaw({
+        pool,
+        ctx: rawCtx!,
+        dateFrom: fromStr,
+        dateTo: toStr,
+        locationSelection,
+        allowedStores: req.allowedStoreNames,
+        itemNumbers,
+      });
+    }
 
-    const netSalesExpr = meta.hasNetSales
-      ? `SUM(ISNULL(d.netsales, d.linetotal))`
-      : `SUM(d.linetotal)`;
-
-    const combinedReq = pool
-      .request()
-      .input('dateFrom', sql.Date, fromStr)
-      .input('dateTo', sql.Date, toStr);
-
-    const perPromoReq = pool
-      .request()
-      .input('dateFrom', sql.Date, fromStr)
-      .input('dateTo', sql.Date, toStr);
-
-    const combinedLocWhere = applyLocationFilterSql(
-      combinedReq,
-      locationSelection,
-      req.allowedStoreNames,
-      'd.locationname'
-    );
-    const perPromoLocWhere = applyLocationFilterSql(
-      perPromoReq,
-      locationSelection,
-      req.allowedStoreNames,
-      'd.locationname'
-    );
-
-    const combinedPromoWhere = applyPromoFilterSql(combinedReq, itemNumbers, '', 'd');
-    const perPromoFilterWhere = applyPromoFilterSql(perPromoReq, itemNumbers, '', 'd');
-
-    const [combinedRes, perPromoRes] = await Promise.all([
-      combinedReq.query(`
-        SELECT
-          DATEPART(HOUR, d.TRANSDATETIME) AS hourOfDay,
-          ISNULL(SUM(d.LINECOUNT), 0) AS qty,
-          ISNULL(SUM(d.linetotal), 0) AS amt,
-          ISNULL(${netSalesExpr}, 0) AS netSales,
-          ${checkCountExpr} AS checkCount
-        FROM dbo.dts_details d
-        ${joinClause}
-        WHERE ${majorExpr} = 'Promotion'
-          AND d.TRANSACTIONTYPE = 'Item Sale'
-          AND d.businessdate BETWEEN @dateFrom AND @dateTo
-          AND d.TRANSDATETIME IS NOT NULL
-          ${combinedLocWhere}
-          ${combinedPromoWhere}
-        GROUP BY DATEPART(HOUR, d.TRANSDATETIME)
-        ORDER BY hourOfDay ASC
-      `),
-      perPromoReq.query(`
-        SELECT
-          DATEPART(HOUR, d.TRANSDATETIME) AS hourOfDay,
-          CAST(d.Itemnumber AS VARCHAR(50)) AS itemNumber,
-          MAX(d.ITEMNAME) AS itemName,
-          ISNULL(SUM(d.LINECOUNT), 0) AS qty,
-          ISNULL(SUM(d.linetotal), 0) AS amt,
-          ISNULL(${netSalesExpr}, 0) AS netSales,
-          ${checkCountExpr} AS checkCount
-        FROM dbo.dts_details d
-        ${joinClause}
-        WHERE ${majorExpr} = 'Promotion'
-          AND d.TRANSACTIONTYPE = 'Item Sale'
-          AND d.businessdate BETWEEN @dateFrom AND @dateTo
-          AND d.TRANSDATETIME IS NOT NULL
-          ${perPromoLocWhere}
-          ${perPromoFilterWhere}
-        GROUP BY
-          DATEPART(HOUR, d.TRANSDATETIME),
-          CAST(d.Itemnumber AS VARCHAR(50))
-      `),
-    ]);
-
+    // Build BOTH per-promo hourly series AND combined 0..23 totals in one pass (eliminates double scan)
     const combinedMap = new Map<
       number,
       { hour: number; qty: number; amt: number; netSales: number; checkCount: number }
     >();
-    for (const r of combinedRes.recordset) {
-      const hr = Number(r.hourOfDay);
-      if (!Number.isInteger(hr) || hr < 0 || hr > 23) continue;
-      combinedMap.set(hr, {
+    const promoBuckets = new Map<
+      string,
+      {
+        itemNumber: string;
+        itemName: string;
+        totalAmt: number;
+        totalQty: number;
+        totalChecks: number;
+        hourMap: Map<number, { hour: number; qty: number; amt: number; netSales: number; checkCount: number }>;
+      }
+    >();
+
+    for (const r of rawRows) {
+      const hr = r.hour;
+      if (!r.itemNumber || !Number.isInteger(hr) || hr < 0 || hr > 23) continue;
+
+      const comb = combinedMap.get(hr) ?? { hour: hr, qty: 0, amt: 0, netSales: 0, checkCount: 0 };
+      comb.qty += r.qty;
+      comb.amt += r.amt;
+      comb.netSales += r.netSales;
+      comb.checkCount += r.checkCount;
+      combinedMap.set(hr, comb);
+
+      let entry = promoBuckets.get(r.itemNumber);
+      if (!entry) {
+        entry = {
+          itemNumber: r.itemNumber,
+          itemName: r.itemName || `Promo #${r.itemNumber}`,
+          totalAmt: 0,
+          totalQty: 0,
+          totalChecks: 0,
+          hourMap: new Map(),
+        };
+        promoBuckets.set(r.itemNumber, entry);
+      }
+      if (r.itemName) entry.itemName = r.itemName;
+
+      entry.totalAmt += r.amt;
+      entry.totalQty += r.qty;
+      entry.totalChecks += r.checkCount;
+
+      const existingHour = entry.hourMap.get(hr) ?? {
         hour: hr,
-        qty: Number(r.qty ?? 0),
-        amt: Number(r.amt ?? 0),
-        netSales: Number(r.netSales ?? 0),
-        checkCount: Number(r.checkCount ?? 0),
-      });
+        qty: 0,
+        amt: 0,
+        netSales: 0,
+        checkCount: 0,
+      };
+      existingHour.qty += r.qty;
+      existingHour.amt += r.amt;
+      existingHour.netSales += r.netSales;
+      existingHour.checkCount += r.checkCount;
+      entry.hourMap.set(hr, existingHour);
     }
 
     const hourly = Array.from({ length: 24 }, (_, hr) => {
@@ -1096,49 +1892,6 @@ promotionsRouter.post('/hourly', async (req: AuthenticatedRequest, res) => {
         }
       );
     });
-
-    const promoBuckets = new Map<
-      string,
-      {
-        itemNumber: string;
-        itemName: string;
-        totalAmt: number;
-        totalQty: number;
-        totalChecks: number;
-        hourMap: Map<number, { hour: number; qty: number; amt: number; netSales: number; checkCount: number }>;
-      }
-    >();
-
-    for (const r of perPromoRes.recordset) {
-      const hr = Number(r.hourOfDay);
-      const code = String(r.itemNumber ?? '').trim();
-      const name = String(r.itemName ?? '').trim();
-      if (!code || !Number.isInteger(hr) || hr < 0 || hr > 23) continue;
-
-      let entry = promoBuckets.get(code);
-      if (!entry) {
-        entry = {
-          itemNumber: code,
-          itemName: name || `Promo #${code}`,
-          totalAmt: 0,
-          totalQty: 0,
-          totalChecks: 0,
-          hourMap: new Map(),
-        };
-        promoBuckets.set(code, entry);
-      }
-      if (name) entry.itemName = name;
-
-      const qty = Number(r.qty ?? 0);
-      const amt = Number(r.amt ?? 0);
-      const netSales = Number(r.netSales ?? 0);
-      const checkCount = Number(r.checkCount ?? 0);
-
-      entry.totalAmt += amt;
-      entry.totalQty += qty;
-      entry.totalChecks += checkCount;
-      entry.hourMap.set(hr, { hour: hr, qty, amt, netSales, checkCount });
-    }
 
     const byPromo = Array.from(promoBuckets.values())
       .sort((a, b) => b.totalAmt - a.totalAmt || b.totalQty - a.totalQty)
@@ -1174,17 +1927,14 @@ promotionsRouter.post('/hourly', async (req: AuthenticatedRequest, res) => {
       byPromo,
     });
   } catch (error) {
-    console.error('Error fetching Promotions hourly distribution:', error);
-    res.status(500).json({
-      error: `Failed to retrieve Promotion hourly distribution: ${(error as Error).message}`,
-    });
+    handlePromotionsError(res, 'Promotion hourly distribution', error);
   }
 });
 
 /**
  * POST /api/reports/promotions/check-details
  * Drill-down into guest checks / receipts where a specific promotion item was sold.
- * Returns Target Promotion, Bundled (zero-price component), and Co-Sold items on those receipts.
+ * Enforces a 31-day cap on ALL/multi-store queries and applies location filters to both self-join sides.
  */
 promotionsRouter.post('/check-details', async (req: AuthenticatedRequest, res) => {
   const { itemNumber, itemName, dateFrom, dateTo } = req.body ?? {};
@@ -1194,8 +1944,9 @@ promotionsRouter.post('/check-details', async (req: AuthenticatedRequest, res) =
     return;
   }
 
-  if (!dateFrom || !dateTo) {
-    res.status(400).json({ error: 'Date From and Date To are required.' });
+  const dates = validateIsoDateRange(dateFrom, dateTo);
+  if (!dates.ok) {
+    res.status(400).json({ error: dates.error });
     return;
   }
 
@@ -1207,78 +1958,152 @@ promotionsRouter.post('/check-details', async (req: AuthenticatedRequest, res) =
     locationLabel: 'ALL',
   };
 
+  const guardrailError = checkAllStoresCheckDetailsGuardrail(
+    locationSelection,
+    dates.dateFrom,
+    dates.dateTo,
+  );
+  if (guardrailError) {
+    res.status(400).json({ error: guardrailError });
+    return;
+  }
+
   try {
     const pool = await getPool();
-    const meta = await resolveDtsDetailsMeta(pool);
-
-    const hasDirectMajor = Boolean(meta.majorCol);
-    const hasDirectFamily = Boolean(meta.familyCol);
-    const needsObjectJoin = !hasDirectMajor || !hasDirectFamily;
-
-    const majorExpr = hasDirectMajor ? `d.[${meta.majorCol}]` : `o.majorgroup`;
-    const familyExpr = hasDirectFamily ? `d.[${meta.familyCol}]` : `o.familygroup`;
-    const joinClause = needsObjectJoin
-      ? `LEFT JOIN dbo.dts_object o ON CAST(d.ITEMNUMBER AS VARCHAR(50)) = CAST(o.itemnumber AS VARCHAR(50))`
-      : '';
-
-    const checkKeyCol = meta.hasGuestCheckId ? 'GUESTCHECKID' : 'FCRINVNUM';
+    const ctx = await buildRawPromoContext(pool);
+    const checkKeyCol = ctx.dtsMeta.hasGuestCheckId ? 'GUESTCHECKID' : 'FCRINVNUM';
 
     const pairedReq = pool
       .request()
-      .input('itemNumber', sql.VarChar(50), trimmedItemNumber)
-      .input('dateFrom', sql.Date, dateFrom)
-      .input('dateTo', sql.Date, dateTo);
+      .input('dateFrom', sql.Date, dates.dateFrom)
+      .input('dateTo', sql.Date, dates.dateTo);
+
+    if (!bindTypedItemParam(pairedReq, 'itemNumber', trimmedItemNumber, ctx.dtsMeta.itemNumberIsNumeric)) {
+      res.json({
+        promo: {
+          itemNumber: trimmedItemNumber,
+          itemName: typeof itemName === 'string' ? itemName.trim() : '',
+          locationName: locationSelection.locationLabel,
+          locationNames: locationSelection.selectedLocations,
+          dateFrom: dates.dateFrom,
+          dateTo: dates.dateTo,
+          totalChecksMatched: 0,
+          totalPromoQty: 0,
+          totalPromoAmt: 0,
+        },
+        pairedItems: [],
+      });
+      return;
+    }
+
     const locationFilterPromo = applyLocationFilterSql(
       pairedReq,
       locationSelection,
       req.allowedStoreNames,
-      'p.locationname'
+      'p.locationname',
     );
+    // Reuse the same bound location parameters for the outer self-join table d
+    const locationFilterOuter = locationFilterPromo.replace(/\bp\.locationname\b/g, 'd.locationname');
 
-    // Paired, Bundled, and Co-Sold items across ALL checks that contained this promotion item
-    const pairedQuery = `
-      ;WITH PromoChecks AS (
-        SELECT DISTINCT
-          p.locationname,
-          p.businessdate,
-          p.${checkKeyCol} AS checkKey
-        FROM dbo.dts_details p
-        WHERE p.businessdate BETWEEN @dateFrom AND @dateTo
-          AND p.TRANSACTIONTYPE = 'Item Sale'
-          AND CAST(p.ITEMNUMBER AS VARCHAR(50)) = @itemNumber
-          ${locationFilterPromo}
-          AND p.${checkKeyCol} IS NOT NULL
-      )
-      SELECT
-        CAST(d.ITEMNUMBER AS VARCHAR(50)) AS itemNumber,
-        d.ITEMNAME AS itemName,
-        ${majorExpr} AS majorGroup,
-        ${familyExpr} AS familyGroup,
-        COUNT(DISTINCT CONCAT(d.locationname, '|', CONVERT(VARCHAR(10), d.businessdate, 120), '|', CAST(d.${checkKeyCol} AS VARCHAR(100)))) AS checkFrequency,
-        SUM(d.LINECOUNT) AS totalQty,
-        SUM(d.linetotal) AS totalAmt
-      FROM dbo.dts_details d
-      INNER JOIN PromoChecks pc
-        ON d.locationname = pc.locationname
-        AND d.businessdate = pc.businessdate
-        AND d.${checkKeyCol} = pc.checkKey
-      ${joinClause}
-      WHERE d.TRANSACTIONTYPE = 'Item Sale'
-        AND d.businessdate BETWEEN @dateFrom AND @dateTo
-      GROUP BY
-        CAST(d.ITEMNUMBER AS VARCHAR(50)),
-        d.ITEMNAME,
-        ${majorExpr},
-        ${familyExpr}
-      ORDER BY
-        CASE
-          WHEN CAST(d.ITEMNUMBER AS VARCHAR(50)) = @itemNumber THEN 0
-          WHEN ABS(SUM(ISNULL(d.linetotal, 0))) < 0.005 THEN 1
-          ELSE 2
-        END ASC,
-        checkFrequency DESC,
-        SUM(d.LINECOUNT) DESC
-    `;
+    const rawMajorExpr = ctx.hasDirectMajor
+      ? `MAX(CAST(d.[${ctx.dtsMeta.majorCol!}] AS VARCHAR(100)))`
+      : `CAST(NULL AS VARCHAR(100))`;
+    const rawFamilyExpr = ctx.hasDirectFamily
+      ? `MAX(CAST(d.[${ctx.dtsMeta.familyCol!}] AS VARCHAR(100)))`
+      : `CAST(NULL AS VARCHAR(100))`;
+
+    const pairedQuery = ctx.needsObjectJoin
+      ? `
+        ;WITH PromoChecks AS (
+          SELECT DISTINCT
+            p.locationname,
+            p.businessdate,
+            p.${checkKeyCol} AS checkKey
+          FROM dbo.dts_details p
+          WHERE p.businessdate BETWEEN @dateFrom AND @dateTo
+            AND p.TRANSACTIONTYPE = 'Item Sale'
+            AND p.ITEMNUMBER = @itemNumber
+            ${locationFilterPromo}
+            AND p.${checkKeyCol} IS NOT NULL
+        ),
+        PairedAgg AS (
+          SELECT
+            LTRIM(RTRIM(CAST(d.ITEMNUMBER AS VARCHAR(50)))) AS itemNumber,
+            MAX(d.ITEMNAME) AS itemName,
+            ${rawMajorExpr} AS rawMajor,
+            ${rawFamilyExpr} AS rawFamily,
+            COUNT(DISTINCT CONCAT(d.locationname, '|', CONVERT(VARCHAR(10), d.businessdate, 120), '|', CAST(d.${checkKeyCol} AS VARCHAR(100)))) AS checkFrequency,
+            SUM(d.LINECOUNT) AS totalQty,
+            SUM(d.linetotal) AS totalAmt
+          FROM dbo.dts_details d
+          INNER JOIN PromoChecks pc
+            ON d.locationname = pc.locationname
+            AND d.businessdate = pc.businessdate
+            AND d.${checkKeyCol} = pc.checkKey
+          WHERE d.TRANSACTIONTYPE = 'Item Sale'
+            AND d.businessdate BETWEEN @dateFrom AND @dateTo
+            ${locationFilterOuter}
+          GROUP BY d.ITEMNUMBER
+        ),
+        ${buildObjLookupCte(ctx.objMeta)}
+        SELECT
+          pa.itemNumber,
+          pa.itemName,
+          COALESCE(NULLIF(pa.rawMajor, ''), o.majorgroup, 'Uncategorized') AS majorGroup,
+          COALESCE(NULLIF(pa.rawFamily, ''), o.familygroup, 'Uncategorized') AS familyGroup,
+          pa.checkFrequency,
+          pa.totalQty,
+          pa.totalAmt
+        FROM PairedAgg pa
+        LEFT JOIN ObjLookup o ON o.itemnumber = pa.itemNumber
+        ORDER BY
+          CASE
+            WHEN pa.itemNumber = CAST(@itemNumber AS VARCHAR(50)) THEN 0
+            WHEN ABS(ISNULL(pa.totalAmt, 0)) < 0.005 THEN 1
+            ELSE 2
+          END ASC,
+          pa.checkFrequency DESC,
+          pa.totalQty DESC
+      `
+      : `
+        ;WITH PromoChecks AS (
+          SELECT DISTINCT
+            p.locationname,
+            p.businessdate,
+            p.${checkKeyCol} AS checkKey
+          FROM dbo.dts_details p
+          WHERE p.businessdate BETWEEN @dateFrom AND @dateTo
+            AND p.TRANSACTIONTYPE = 'Item Sale'
+            AND p.ITEMNUMBER = @itemNumber
+            ${locationFilterPromo}
+            AND p.${checkKeyCol} IS NOT NULL
+        )
+        SELECT
+          LTRIM(RTRIM(CAST(d.ITEMNUMBER AS VARCHAR(50)))) AS itemNumber,
+          MAX(d.ITEMNAME) AS itemName,
+          MAX(d.[${ctx.dtsMeta.majorCol!}]) AS majorGroup,
+          MAX(d.[${ctx.dtsMeta.familyCol!}]) AS familyGroup,
+          COUNT(DISTINCT CONCAT(d.locationname, '|', CONVERT(VARCHAR(10), d.businessdate, 120), '|', CAST(d.${checkKeyCol} AS VARCHAR(100)))) AS checkFrequency,
+          SUM(d.LINECOUNT) AS totalQty,
+          SUM(d.linetotal) AS totalAmt
+        FROM dbo.dts_details d
+        INNER JOIN PromoChecks pc
+          ON d.locationname = pc.locationname
+          AND d.businessdate = pc.businessdate
+          AND d.${checkKeyCol} = pc.checkKey
+        WHERE d.TRANSACTIONTYPE = 'Item Sale'
+          AND d.businessdate BETWEEN @dateFrom AND @dateTo
+          ${locationFilterOuter}
+        GROUP BY d.ITEMNUMBER
+        ORDER BY
+          CASE
+            WHEN d.ITEMNUMBER = @itemNumber THEN 0
+            WHEN ABS(SUM(ISNULL(d.linetotal, 0))) < 0.005 THEN 1
+            ELSE 2
+          END ASC,
+          checkFrequency DESC,
+          SUM(d.LINECOUNT) DESC
+      `;
 
     const pairedRes = await pairedReq.query(pairedQuery);
 
@@ -1312,8 +2137,8 @@ promotionsRouter.post('/check-details', async (req: AuthenticatedRequest, res) =
             : targetPromoRow?.itemName ?? '',
         locationName: locationSelection.locationLabel,
         locationNames: locationSelection.selectedLocations,
-        dateFrom,
-        dateTo,
+        dateFrom: dates.dateFrom,
+        dateTo: dates.dateTo,
         totalChecksMatched: targetPromoRow?.checkFrequency ?? 0,
         totalPromoQty: targetPromoRow?.totalQty ?? 0,
         totalPromoAmt: targetPromoRow?.totalAmt ?? 0,
@@ -1321,9 +2146,6 @@ promotionsRouter.post('/check-details', async (req: AuthenticatedRequest, res) =
       pairedItems,
     });
   } catch (error) {
-    console.error('Error fetching Promotion check details:', error);
-    res.status(500).json({
-      error: `Failed to retrieve Promotion check details: ${(error as Error).message}`,
-    });
+    handlePromotionsError(res, 'Promotion check details', error);
   }
 });

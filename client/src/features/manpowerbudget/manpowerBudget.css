@@ -1,0 +1,336 @@
+.mp-workspace {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+}
+
+.mp-num {
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  white-space: nowrap;
+}
+
+/* Horizontal Ledger Strip (replaces repetitive KPI cards) */
+.mp-ledger-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  background: var(--app-surface);
+  border: 1px solid var(--border-color);
+  border-radius: 0.75rem;
+  overflow: hidden;
+}
+
+.mp-ledger-cell {
+  padding: 0.9rem 1.15rem;
+  border-right: 1px solid var(--border-color);
+  min-width: 0;
+}
+
+.mp-ledger-cell:last-child {
+  border-right: 0;
+}
+
+.mp-ledger-label {
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+  margin-bottom: 0.25rem;
+}
+
+.mp-ledger-value {
+  font-size: 1.35rem;
+  font-weight: 700;
+  line-height: 1.2;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.02em;
+}
+
+.mp-ledger-sub {
+  font-size: 0.74rem;
+  color: var(--text-secondary);
+  margin-top: 0.25rem;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Sub-tab navigation */
+.mp-tab-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  padding: 0.3rem;
+  background: var(--app-surface);
+  border: 1px solid var(--border-color);
+  border-radius: 0.65rem;
+  width: fit-content;
+}
+
+.mp-tab-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 0.84rem;
+  font-weight: 600;
+  padding: 0.48rem 0.9rem;
+  border-radius: 0.45rem;
+  cursor: pointer;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.mp-tab-btn:hover {
+  color: var(--text-primary);
+  background: rgba(128, 128, 128, 0.08);
+}
+
+.mp-tab-btn.active {
+  background: var(--brand-orange);
+  color: #ffffff;
+}
+
+/* Surface panel */
+.mp-panel {
+  background: var(--app-surface);
+  border: 1px solid var(--border-color);
+  border-radius: 0.75rem;
+  overflow: hidden;
+}
+
+.mp-panel-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.85rem 1.15rem;
+  border-bottom: 1px solid var(--border-color);
+}
+
+/* Status pills */
+.mp-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  padding: 0.18rem 0.55rem;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.mp-pill-ok {
+  background: rgba(22, 163, 74, 0.12);
+  color: #15803d;
+}
+
+.mp-pill-warn {
+  background: rgba(217, 119, 6, 0.14);
+  color: #b45309;
+}
+
+.mp-pill-breach {
+  background: rgba(220, 38, 38, 0.12);
+  color: #b91c1c;
+}
+
+.mp-pill-neutral {
+  background: rgba(100, 116, 139, 0.12);
+  color: var(--text-secondary);
+}
+
+.mp-pill-tier {
+  background: rgba(255, 107, 26, 0.12);
+  color: var(--brand-orange-dark);
+}
+
+[data-theme='dark'] .mp-pill-ok {
+  background: rgba(34, 197, 94, 0.18);
+  color: #86efac;
+}
+
+[data-theme='dark'] .mp-pill-warn {
+  background: rgba(245, 158, 11, 0.2);
+  color: #fcd34d;
+}
+
+[data-theme='dark'] .mp-pill-breach {
+  background: rgba(239, 68, 68, 0.2);
+  color: #fca5a5;
+}
+
+[data-theme='dark'] .mp-pill-tier {
+  background: rgba(255, 107, 26, 0.22);
+  color: #fdba74;
+}
+
+/* Tables & sticky 31-day Man-Hours Grid */
+.mp-table-wrap {
+  overflow-x: auto;
+  max-height: 68vh;
+}
+
+.mp-table {
+  width: 100%;
+  margin-bottom: 0;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: 0.82rem;
+}
+
+.mp-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  background: var(--app-bg);
+  color: var(--text-secondary);
+  font-size: 0.72rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  border-bottom: 1px solid var(--border-color);
+  padding: 0.55rem 0.65rem;
+  white-space: nowrap;
+}
+
+.mp-table tbody td {
+  padding: 0.45rem 0.65rem;
+  border-bottom: 1px solid var(--border-color);
+  vertical-align: middle;
+  color: var(--text-primary);
+}
+
+.mp-table tbody tr:hover td {
+  background: rgba(255, 107, 26, 0.035);
+}
+
+.mp-table tfoot td {
+  position: sticky;
+  bottom: 0;
+  z-index: 3;
+  background: var(--app-bg);
+  border-top: 2px solid var(--border-color);
+  font-weight: 700;
+  padding: 0.55rem 0.65rem;
+  color: var(--text-primary);
+}
+
+.mp-sticky-col {
+  position: sticky;
+  left: 0;
+  z-index: 2;
+  background: var(--app-surface);
+  border-right: 1px solid var(--border-color);
+}
+
+.mp-table thead th.mp-sticky-col,
+.mp-table tfoot td.mp-sticky-col {
+  z-index: 4;
+  background: var(--app-bg);
+}
+
+.mp-row-unencoded td {
+  background: rgba(220, 38, 38, 0.055);
+}
+
+.mp-cell-exceeds {
+  background: rgba(217, 119, 6, 0.12) !important;
+}
+
+/* Compact inline inputs */
+.mp-num-input {
+  width: 4.5rem;
+  padding: 0.22rem 0.4rem;
+  font-size: 0.8rem;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  border: 1px solid var(--border-color);
+  border-radius: 0.35rem;
+  background: var(--app-surface);
+  color: var(--text-primary);
+}
+
+.mp-num-input-sm {
+  width: 3.4rem;
+  padding: 0.18rem 0.3rem;
+}
+
+.mp-num-input-lg {
+  width: 6.5rem;
+}
+
+.mp-num-input:focus {
+  outline: none;
+  border-color: var(--brand-orange);
+  box-shadow: 0 0 0 2px rgba(255, 107, 26, 0.18);
+}
+
+.mp-num-input:disabled {
+  opacity: 0.65;
+  background: var(--app-bg);
+  cursor: not-allowed;
+}
+
+/* Jan-Dec CS% strip in Plantilla */
+.mp-month-strip {
+  display: grid;
+  grid-template-columns: repeat(12, minmax(84px, 1fr));
+  overflow-x: auto;
+  border-top: 1px solid var(--border-color);
+}
+
+.mp-month-cell {
+  padding: 0.65rem 0.55rem;
+  border-right: 1px solid var(--border-color);
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.mp-month-cell:last-child {
+  border-right: 0;
+}
+
+/* Dark theme overrides */
+[data-theme='dark'] .mp-table thead th,
+[data-theme='dark'] .mp-table tfoot td {
+  background: #1a2130;
+}
+
+[data-theme='dark'] .mp-sticky-col {
+  background: #141a26;
+}
+
+[data-theme='dark'] .mp-panel,
+[data-theme='dark'] .mp-ledger-strip,
+[data-theme='dark'] .mp-tab-bar {
+  background: #141a26;
+  border-color: rgba(255, 255, 255, 0.08);
+}
+
+@media (max-width: 992px) {
+  .mp-ledger-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .mp-ledger-cell:nth-child(2) {
+    border-right: 0;
+  }
+  .mp-ledger-cell:nth-child(1),
+  .mp-ledger-cell:nth-child(2) {
+    border-bottom: 1px solid var(--border-color);
+  }
+}
+
+@media (max-width: 576px) {
+  .mp-ledger-strip {
+    grid-template-columns: 1fr;
+  }
+  .mp-ledger-cell {
+    border-right: 0;
+    border-bottom: 1px solid var(--border-color);
+  }
+  .mp-ledger-cell:last-child {
+    border-bottom: 0;
+  }
+}
