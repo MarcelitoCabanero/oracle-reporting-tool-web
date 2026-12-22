@@ -76,7 +76,7 @@ SET ANSI_NULLS ON;
 SET QUOTED_IDENTIFIER ON;
 GO
 
-CREATE OR ALTER PROCEDURE dbo.usp_Load_agg_daily_menuitem
+ALTER PROCEDURE dbo.usp_Load_agg_daily_menuitem
   @DateFrom DATE,
   @DateTo   DATE
 AS

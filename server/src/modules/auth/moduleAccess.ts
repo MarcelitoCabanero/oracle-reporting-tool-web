@@ -58,6 +58,12 @@ export const MODULE_CATALOG = [
     description: 'End-of-Day store sales review, verification, and locking',
   },
   {
+    key: 'manpower-budget',
+    label: 'Manpower Budget',
+    section: 'Reports',
+    description: 'Wage rate cards, store plantilla, daily man-hours schedule, and CS% monitoring',
+  },
+  {
     key: 'promotions',
     label: 'Promotions',
     section: 'Marketing',
@@ -80,12 +86,6 @@ export const MODULE_CATALOG = [
     label: 'Deposit Monitoring',
     section: 'Finance',
     description: 'Daily store deposits, deductions, and approval workflow',
-  },
-  {
-    key: 'manpower-budget',
-    label: 'Manpower Budget',
-    section: 'Finance',
-    description: 'Wage rate cards, store plantilla, daily man-hours schedule, and CS% monitoring',
   },
   {
     key: 'announcements',

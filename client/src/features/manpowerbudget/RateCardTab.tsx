@@ -1,9 +1,11 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  CalendarPlus,
   CheckCircle2,
   FileSpreadsheet,
   Lock,
+  Pencil,
   Plus,
   RefreshCw,
   Save,
@@ -20,6 +22,7 @@ import {
   type RateCardsResponse,
   type RateVersionLine,
   type StoreRateConfig,
+  type WageTier,
 } from './manpowerBudgetApi';
 import { exportRateCardToExcel } from './manpowerExport';
 
@@ -43,6 +46,31 @@ interface EditableVersionState {
   lines: RateVersionLine[];
 }
 
+type TierModalState =
+  | { open: false }
+  | {
+      open: true;
+      mode: 'add' | 'edit';
+      tierId: number | null;
+      tierCode: string;
+      tierName: string;
+      description: string;
+      cloneFromTierId: string; // '' = start blank, or tierId string
+    };
+
+type EffectiveDateModalState =
+  | { open: false }
+  | {
+      open: true;
+      effectiveFrom: string;
+      cloneFromVersionId: string; // '' = start blank, or versionId string
+      notes: string;
+    };
+
+function normalizeTierCodePreview(raw: string): string {
+  return raw.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '_');
+}
+
 export function RateCardTab({ token, canEdit, onUpdated }: RateCardTabProps) {
   const [data, setData] = useState<RateCardsResponse | null>(null);
   const [selectedTierId, setSelectedTierId] = useState<number | null>(null);
@@ -50,11 +78,11 @@ export function RateCardTab({ token, canEdit, onUpdated }: RateCardTabProps) {
   const [draftVersion, setDraftVersion] = useState<EditableVersionState | null>(null);
   const [versionDirty, setVersionDirty] = useState(false);
 
-  // Inline new tier form
-  const [showNewTier, setShowNewTier] = useState(false);
-  const [newTierCode, setNewTierCode] = useState('');
-  const [newTierName, setNewTierName] = useState('');
-  const [newTierDesc, setNewTierDesc] = useState('');
+  // Modal states
+  const [tierModal, setTierModal] = useState<TierModalState>({ open: false });
+  const [effModal, setEffModal] = useState<EffectiveDateModalState>({ open: false });
+  const [modalBusy, setModalBusy] = useState(false);
+  const [modalError, setModalError] = useState<string | null>(null);
 
   // Store config editing
   const [storeSearch, setStoreSearch] = useState('');
@@ -135,7 +163,10 @@ export function RateCardTab({ token, canEdit, onUpdated }: RateCardTabProps) {
     setVersionDirty(false);
   }
 
-  async function loadRateCards(preserveTierId?: number | null, preserveVersionId?: number | null) {
+  async function loadRateCards(
+    preserveTierId?: number | null,
+    preserveVersionId?: number | null
+  ) {
     setLoading(true);
     setError(null);
     try {
@@ -179,7 +210,7 @@ export function RateCardTab({ token, canEdit, onUpdated }: RateCardTabProps) {
     return data.versions.filter((v) => v.tierId === selectedTierId);
   }, [data, selectedTierId]);
 
-  const activeTier = useMemo(
+  const activeTier: WageTier | null = useMemo(
     () => data?.tiers.find((t) => t.tierId === selectedTierId) ?? null,
     [data, selectedTierId]
   );
@@ -239,17 +270,188 @@ export function RateCardTab({ token, canEdit, onUpdated }: RateCardTabProps) {
     setSuccessMsg(null);
   }
 
-  function startNewEffectiveVersion() {
-    if (!draftVersion || !canEdit) return;
-    setSelectedVersionId(null);
-    setDraftVersion({
-      ...draftVersion,
-      versionId: null,
+  /* ---------- Modal Openers & Submit Handlers ---------- */
+
+  function openAddTierModal() {
+    setModalError(null);
+    setTierModal({
+      open: true,
+      mode: 'add',
+      tierId: null,
+      tierCode: '',
+      tierName: '',
+      description: '',
+      cloneFromTierId: selectedTierId ? String(selectedTierId) : '',
+    });
+  }
+
+  function openEditTierModal() {
+    if (!activeTier) return;
+    setModalError(null);
+    setTierModal({
+      open: true,
+      mode: 'edit',
+      tierId: activeTier.tierId,
+      tierCode: activeTier.tierCode,
+      tierName: activeTier.tierName,
+      description: activeTier.description,
+      cloneFromTierId: '',
+    });
+  }
+
+  function openNewEffectiveDateModal() {
+    if (!activeTier) return;
+    setModalError(null);
+    setEffModal({
+      open: true,
       effectiveFrom: new Date().toISOString().slice(0, 10),
+      cloneFromVersionId: selectedVersionId ? String(selectedVersionId) : '',
       notes: '',
     });
-    setVersionDirty(true);
-    setSuccessMsg('Cloned current rates into a new Effective Date draft. Adjust rates and save.');
+  }
+
+  async function handleSubmitTierModal() {
+    if (!tierModal.open || !canEdit) return;
+    const cleanCode = normalizeTierCodePreview(tierModal.tierCode);
+    const cleanName = tierModal.tierName.trim();
+    if (!cleanCode || !cleanName) {
+      setModalError('Tier Code and Tier Name are required.');
+      return;
+    }
+
+    setModalBusy(true);
+    setModalError(null);
+    setError(null);
+    setSuccessMsg(null);
+    try {
+      const res = await saveWageTierApi(token, {
+        tierId: tierModal.mode === 'edit' ? tierModal.tierId : null,
+        tierCode: cleanCode,
+        tierName: cleanName,
+        description: tierModal.description.trim(),
+      });
+
+      let createdVersionId: number | null =
+        tierModal.mode === 'edit' ? selectedVersionId : null;
+
+      // For a newly added tier, optionally seed its initial effective-dated rate card
+      if (tierModal.mode === 'add' && data) {
+        const sourceTierId = tierModal.cloneFromTierId
+          ? Number(tierModal.cloneFromTierId)
+          : null;
+        const sourceVersion = sourceTierId
+          ? data.versions.find((v) => v.tierId === sourceTierId) ?? null
+          : null;
+
+        const seedRes = await saveRateVersionApi(token, {
+          versionId: null,
+          tierId: res.tierId,
+          effectiveFrom: new Date().toISOString().slice(0, 10),
+          workingDaysPerMonth: sourceVersion?.workingDaysPerMonth ?? 26,
+          paidHoursPerDay: sourceVersion?.paidHoursPerDay ?? 8,
+          shiftHours: sourceVersion?.shiftHours ?? 9,
+          benefitsPct: sourceVersion?.benefitsPct ?? 0.14,
+          agencyScPct: sourceVersion?.agencyScPct ?? 0.1,
+          defaultTranspoDaily: sourceVersion?.defaultTranspoDaily ?? 0,
+          notes: sourceVersion
+            ? `Initial rates copied from ${
+                data.tiers.find((t) => t.tierId === sourceTierId)?.tierCode ?? 'existing tier'
+              }`
+            : 'Initial baseline rates',
+          lines: sourceVersion
+            ? sourceVersion.lines.map((l) => ({
+                positionCode: l.positionCode,
+                basicRate: l.basicRate,
+                positionPremium: l.positionPremium,
+                monthlyAllowance: l.monthlyAllowance,
+                applyAgencySc: l.applyAgencySc,
+              }))
+            : data.positions.map((p) => ({
+                positionCode: p.positionCode,
+                basicRate: 0,
+                positionPremium: 0,
+                monthlyAllowance: 0,
+                applyAgencySc: Boolean(p.defaultApplyAgencySc),
+              })),
+        });
+        createdVersionId = seedRes.versionId;
+      }
+
+      setTierModal({ open: false });
+      await loadRateCards(res.tierId, createdVersionId);
+      setSuccessMsg(
+        tierModal.mode === 'edit'
+          ? `Updated Wage Tier "${cleanCode} — ${cleanName}".`
+          : `Created Wage Tier "${cleanCode} — ${cleanName}". Review its rates below and click Save Rate Card if needed.`
+      );
+      onUpdated?.();
+    } catch (err) {
+      setModalError(err instanceof Error ? err.message : 'Failed to save Wage Tier.');
+    } finally {
+      setModalBusy(false);
+    }
+  }
+
+  async function handleSubmitEffectiveDateModal() {
+    if (!effModal.open || !canEdit || !activeTier || !data) return;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(effModal.effectiveFrom)) {
+      setModalError('Please choose a valid Effective From date.');
+      return;
+    }
+
+    setModalBusy(true);
+    setModalError(null);
+    setError(null);
+    setSuccessMsg(null);
+    try {
+      const sourceVersionId = effModal.cloneFromVersionId
+        ? Number(effModal.cloneFromVersionId)
+        : null;
+      const sourceVersion = sourceVersionId
+        ? data.versions.find((v) => v.versionId === sourceVersionId) ?? null
+        : null;
+
+      const res = await saveRateVersionApi(token, {
+        versionId: null,
+        tierId: activeTier.tierId,
+        effectiveFrom: effModal.effectiveFrom,
+        workingDaysPerMonth: sourceVersion?.workingDaysPerMonth ?? 26,
+        paidHoursPerDay: sourceVersion?.paidHoursPerDay ?? 8,
+        shiftHours: sourceVersion?.shiftHours ?? 9,
+        benefitsPct: sourceVersion?.benefitsPct ?? 0.14,
+        agencyScPct: sourceVersion?.agencyScPct ?? 0.1,
+        defaultTranspoDaily: sourceVersion?.defaultTranspoDaily ?? 0,
+        notes: effModal.notes.trim(),
+        lines: sourceVersion
+          ? sourceVersion.lines.map((l) => ({
+              positionCode: l.positionCode,
+              basicRate: l.basicRate,
+              positionPremium: l.positionPremium,
+              monthlyAllowance: l.monthlyAllowance,
+              applyAgencySc: l.applyAgencySc,
+            }))
+          : data.positions.map((p) => ({
+              positionCode: p.positionCode,
+              basicRate: 0,
+              positionPremium: 0,
+              monthlyAllowance: 0,
+              applyAgencySc: Boolean(p.defaultApplyAgencySc),
+            })),
+      });
+
+      setEffModal({ open: false });
+      await loadRateCards(activeTier.tierId, res.versionId);
+      setSuccessMsg(
+        `Created new Rate Card for ${activeTier.tierCode} effective ${effModal.effectiveFrom}. Adjust any changed rates below and click Save Rate Card.`
+      );
+      onUpdated?.();
+    } catch (err) {
+      setModalError(
+        err instanceof Error ? err.message : 'Failed to create new effective-dated Rate Card.'
+      );
+    } finally {
+      setModalBusy(false);
+    }
   }
 
   async function handleSaveVersion() {
@@ -278,33 +480,10 @@ export function RateCardTab({ token, canEdit, onUpdated }: RateCardTabProps) {
         })),
       });
       await loadRateCards(draftVersion.tierId, res.versionId);
-      setSuccessMsg(`Rate Card version (${draftVersion.effectiveFrom}) saved.`);
+      setSuccessMsg(`Rate Card (${draftVersion.effectiveFrom}) saved.`);
       onUpdated?.();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to save Rate Card version.');
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  async function handleCreateTier() {
-    if (!canEdit || !newTierCode.trim() || !newTierName.trim()) return;
-    setSaving(true);
-    setError(null);
-    try {
-      const res = await saveWageTierApi(token, {
-        tierCode: newTierCode.trim(),
-        tierName: newTierName.trim(),
-        description: newTierDesc.trim(),
-      });
-      setShowNewTier(false);
-      setNewTierCode('');
-      setNewTierName('');
-      setNewTierDesc('');
-      await loadRateCards(res.tierId, null);
-      setSuccessMsg('Wage Tier created. Configure its initial effective-dated rates and save.');
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to create Wage Tier.');
     } finally {
       setSaving(false);
     }
@@ -374,7 +553,7 @@ export function RateCardTab({ token, canEdit, onUpdated }: RateCardTabProps) {
           <div className="d-flex flex-wrap align-items-center gap-2">
             <select
               className="form-select form-select-sm"
-              style={{ width: 220 }}
+              style={{ width: 'auto', minWidth: 130, maxWidth: '100%' }}
               value={selectedTierId ?? ''}
               onChange={(e) => {
                 const tid = Number(e.target.value);
@@ -384,23 +563,45 @@ export function RateCardTab({ token, canEdit, onUpdated }: RateCardTabProps) {
             >
               {data?.tiers.map((t) => (
                 <option key={t.tierId} value={t.tierId}>
-                  {t.tierCode} — {t.tierName}
+                  {t.tierCode}
                 </option>
               ))}
             </select>
 
+            {canEdit && (
+              <div className="btn-group btn-group-sm" role="group" aria-label="Manage Wage Tier">
+                <button
+                  type="button"
+                  className="btn btn-outline-secondary d-inline-flex align-items-center gap-1"
+                  onClick={openAddTierModal}
+                >
+                  <Plus size={13} />
+                  New Tier
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-outline-secondary d-inline-flex align-items-center gap-1"
+                  onClick={openEditTierModal}
+                  disabled={!activeTier}
+                  title="Edit Tier Code, Name, or Description"
+                >
+                  <Pencil size={12} />
+                  Edit Tier
+                </button>
+              </div>
+            )}
+
             <select
               className="form-select form-select-sm"
-              style={{ width: 170 }}
-              value={selectedVersionId ?? 'NEW'}
+              style={{ width: 165 }}
+              value={selectedVersionId ?? ''}
               onChange={(e) => {
-                if (e.target.value === 'NEW') return;
                 const vid = Number(e.target.value);
-                if (data && selectedTierId) selectVersionIntoDraft(data, selectedTierId, vid);
+                if (data && selectedTierId && vid) selectVersionIntoDraft(data, selectedTierId, vid);
               }}
               aria-label="Select Effective Date Version"
             >
-              {selectedVersionId === null && <option value="NEW">New Draft Version</option>}
+              {tierVersions.length === 0 && <option value="">No rate versions yet</option>}
               {tierVersions.map((v) => (
                 <option key={v.versionId} value={v.versionId}>
                   Eff. {v.effectiveFrom}
@@ -409,25 +610,15 @@ export function RateCardTab({ token, canEdit, onUpdated }: RateCardTabProps) {
             </select>
 
             {canEdit && (
-              <>
-                <button
-                  type="button"
-                  className="btn btn-sm btn-outline-secondary d-inline-flex align-items-center gap-1"
-                  onClick={() => setShowNewTier((s) => !s)}
-                >
-                  <Plus size={13} />
-                  New Tier
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-sm btn-outline-secondary d-inline-flex align-items-center gap-1"
-                  onClick={startNewEffectiveVersion}
-                  disabled={!draftVersion}
-                >
-                  <Plus size={13} />
-                  New Effective Date
-                </button>
-              </>
+              <button
+                type="button"
+                className="btn btn-sm btn-outline-secondary d-inline-flex align-items-center gap-1"
+                onClick={openNewEffectiveDateModal}
+                disabled={!activeTier}
+              >
+                <CalendarPlus size={13} />
+                New Effective Date
+              </button>
             )}
           </div>
 
@@ -442,6 +633,7 @@ export function RateCardTab({ token, canEdit, onUpdated }: RateCardTabProps) {
               className="btn btn-sm btn-outline-secondary"
               onClick={() => void loadRateCards(selectedTierId, selectedVersionId)}
               disabled={loading}
+              title="Reload Rate Cards"
             >
               <RefreshCw size={14} />
             </button>
@@ -491,59 +683,6 @@ export function RateCardTab({ token, canEdit, onUpdated }: RateCardTabProps) {
           </div>
         </div>
 
-        {/* Inline New Tier Form */}
-        {showNewTier && canEdit && (
-          <div className="p-3 border-bottom d-flex flex-wrap align-items-end gap-2">
-            <div>
-              <label className="form-label small fw-semibold mb-1">Tier Code</label>
-              <input
-                type="text"
-                className="form-control form-control-sm"
-                style={{ width: 130 }}
-                placeholder="e.g. VISAYAS"
-                value={newTierCode}
-                onChange={(e) => setNewTierCode(e.target.value)}
-              />
-            </div>
-            <div>
-              <label className="form-label small fw-semibold mb-1">Tier Name</label>
-              <input
-                type="text"
-                className="form-control form-control-sm"
-                style={{ width: 220 }}
-                placeholder="e.g. Visayas Provincial"
-                value={newTierName}
-                onChange={(e) => setNewTierName(e.target.value)}
-              />
-            </div>
-            <div className="flex-grow-1">
-              <label className="form-label small fw-semibold mb-1">Description</label>
-              <input
-                type="text"
-                className="form-control form-control-sm"
-                placeholder="Optional note"
-                value={newTierDesc}
-                onChange={(e) => setNewTierDesc(e.target.value)}
-              />
-            </div>
-            <button
-              type="button"
-              className="btn btn-sm btn-primary"
-              disabled={saving || !newTierCode.trim() || !newTierName.trim()}
-              onClick={() => void handleCreateTier()}
-            >
-              Create Tier
-            </button>
-            <button
-              type="button"
-              className="btn btn-sm btn-outline-secondary"
-              onClick={() => setShowNewTier(false)}
-            >
-              Cancel
-            </button>
-          </div>
-        )}
-
         {/* Payroll Constants Bar */}
         {draftVersion && (
           <div className="p-3 border-bottom d-flex flex-wrap align-items-end gap-3">
@@ -591,23 +730,6 @@ export function RateCardTab({ token, canEdit, onUpdated }: RateCardTabProps) {
                 value={draftVersion.paidHoursPerDay}
                 onChange={(e) =>
                   updateDraftHeader({ paidHoursPerDay: Math.max(1, Number(e.target.value) || 8) })
-                }
-              />
-            </div>
-            <div>
-              <label className="form-label small fw-semibold text-secondary mb-1">
-                Shift MH / Head
-              </label>
-              <input
-                type="number"
-                min={1}
-                max={24}
-                step={0.5}
-                className="mp-num-input d-block"
-                disabled={!canEdit}
-                value={draftVersion.shiftHours}
-                onChange={(e) =>
-                  updateDraftHeader({ shiftHours: Math.max(1, Number(e.target.value) || 9) })
                 }
               />
             </div>
@@ -755,7 +877,7 @@ export function RateCardTab({ token, canEdit, onUpdated }: RateCardTabProps) {
               <tr>
                 <th>Position</th>
                 <th className="mp-num">Daily Basic</th>
-                <th className="mp-num">Daily Premium</th>
+                <th className="mp-num">Allowance</th>
                 <th className="text-center">Agency SC</th>
                 <th className="mp-num">Benefits</th>
                 <th className="mp-num">Agency SC Amt</th>
@@ -879,7 +1001,7 @@ export function RateCardTab({ token, canEdit, onUpdated }: RateCardTabProps) {
                     <td>
                       <select
                         className="form-select form-select-sm"
-                        style={{ width: 210 }}
+                        style={{ width: 'auto', minWidth: 130, maxWidth: '100%' }}
                         disabled={!canEdit}
                         value={draft.tierId}
                         onChange={(e) =>
@@ -895,7 +1017,7 @@ export function RateCardTab({ token, canEdit, onUpdated }: RateCardTabProps) {
                       >
                         {data?.tiers.map((t) => (
                           <option key={t.tierId} value={t.tierId}>
-                            {t.tierCode} — {t.tierName}
+                            {t.tierCode}
                           </option>
                         ))}
                       </select>
@@ -968,6 +1090,264 @@ export function RateCardTab({ token, canEdit, onUpdated }: RateCardTabProps) {
           </table>
         </div>
       </div>
+
+      {/* Add / Edit Wage Tier Modal */}
+      {tierModal.open && (
+        <div
+          className="modal fade show d-block"
+          tabIndex={-1}
+          role="dialog"
+          aria-modal="true"
+          style={{ zIndex: 1065, backgroundColor: 'rgba(0, 0, 0, 0.45)', backdropFilter: 'blur(2px)' }}
+        >
+          <div className="modal-dialog modal-dialog-centered" style={{ maxWidth: 460 }}>
+            <div className="modal-content mp-modal-content rounded-4 shadow">
+              <div className="modal-header border-bottom py-3">
+                <h5 className="modal-title h6 fw-bold mb-0">
+                  {tierModal.mode === 'add' ? 'Add New Wage Tier' : 'Edit Wage Tier'}
+                </h5>
+                <button
+                  type="button"
+                  className="btn-close"
+                  aria-label="Close"
+                  disabled={modalBusy}
+                  onClick={() => setTierModal({ open: false })}
+                />
+              </div>
+
+              <div className="modal-body d-flex flex-column gap-3 py-3">
+                {modalError && (
+                  <div className="alert alert-danger py-2 px-3 mb-0 small d-flex align-items-center gap-2">
+                    <AlertTriangle size={14} />
+                    {modalError}
+                  </div>
+                )}
+
+                <div>
+                  <label className="form-label small fw-semibold mb-1">Tier Code</label>
+                  <input
+                    type="text"
+                    className="form-control form-control-sm"
+                    maxLength={30}
+                    placeholder="e.g. VISAYAS"
+                    disabled={modalBusy}
+                    value={tierModal.tierCode}
+                    onChange={(e) =>
+                      setTierModal({ ...tierModal, tierCode: e.target.value })
+                    }
+                  />
+                  {tierModal.tierCode.trim() && (
+                    <div className="form-text">
+                      Saved as code:{' '}
+                      <code>{normalizeTierCodePreview(tierModal.tierCode)}</code>
+                    </div>
+                  )}
+                </div>
+
+                <div>
+                  <label className="form-label small fw-semibold mb-1">Tier Name</label>
+                  <input
+                    type="text"
+                    className="form-control form-control-sm"
+                    maxLength={80}
+                    placeholder="e.g. Visayas Provincial"
+                    disabled={modalBusy}
+                    value={tierModal.tierName}
+                    onChange={(e) =>
+                      setTierModal({ ...tierModal, tierName: e.target.value })
+                    }
+                  />
+                </div>
+
+                <div>
+                  <label className="form-label small fw-semibold mb-1">
+                    Description <span className="text-secondary fw-normal">(optional)</span>
+                  </label>
+                  <input
+                    type="text"
+                    className="form-control form-control-sm"
+                    maxLength={200}
+                    placeholder="e.g. Regional wage base for Cebu / Iloilo stores"
+                    disabled={modalBusy}
+                    value={tierModal.description}
+                    onChange={(e) =>
+                      setTierModal({ ...tierModal, description: e.target.value })
+                    }
+                  />
+                </div>
+
+                {tierModal.mode === 'add' && data && data.tiers.length > 0 && (
+                  <div>
+                    <label className="form-label small fw-semibold mb-1">
+                      Copy Initial Rates From
+                    </label>
+                    <select
+                      className="form-select form-select-sm"
+                      disabled={modalBusy}
+                      value={tierModal.cloneFromTierId}
+                      onChange={(e) =>
+                        setTierModal({ ...tierModal, cloneFromTierId: e.target.value })
+                      }
+                    >
+                      <option value="">Start from blank (₱0.00)</option>
+                      {data.tiers.map((t) => (
+                        <option key={t.tierId} value={String(t.tierId)}>
+                          {t.tierCode} (latest version)
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+
+                {tierModal.mode === 'edit' && (
+                  <p className="text-secondary small mb-0">
+                    Updating the Tier Code or Name automatically applies to all stores and rate versions linked to this tier.
+                  </p>
+                )}
+              </div>
+
+              <div className="modal-footer mp-modal-footer rounded-bottom-4 py-2">
+                <button
+                  type="button"
+                  className="btn btn-sm btn-outline-secondary"
+                  disabled={modalBusy}
+                  onClick={() => setTierModal({ open: false })}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  disabled={
+                    modalBusy ||
+                    !normalizeTierCodePreview(tierModal.tierCode) ||
+                    !tierModal.tierName.trim()
+                  }
+                  onClick={() => void handleSubmitTierModal()}
+                >
+                  {modalBusy
+                    ? 'Saving...'
+                    : tierModal.mode === 'add'
+                      ? 'Create Tier'
+                      : 'Save Changes'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* New Effective Date Version Modal */}
+      {effModal.open && activeTier && (
+        <div
+          className="modal fade show d-block"
+          tabIndex={-1}
+          role="dialog"
+          aria-modal="true"
+          style={{ zIndex: 1065, backgroundColor: 'rgba(0, 0, 0, 0.45)', backdropFilter: 'blur(2px)' }}
+        >
+          <div className="modal-dialog modal-dialog-centered" style={{ maxWidth: 460 }}>
+            <div className="modal-content mp-modal-content rounded-4 shadow">
+              <div className="modal-header border-bottom py-3">
+                <h5 className="modal-title h6 fw-bold mb-0">
+                  New Effective Date — {activeTier.tierCode}
+                </h5>
+                <button
+                  type="button"
+                  className="btn-close"
+                  aria-label="Close"
+                  disabled={modalBusy}
+                  onClick={() => setEffModal({ open: false })}
+                />
+              </div>
+
+              <div className="modal-body d-flex flex-column gap-3 py-3">
+                {modalError && (
+                  <div className="alert alert-danger py-2 px-3 mb-0 small d-flex align-items-center gap-2">
+                    <AlertTriangle size={14} />
+                    {modalError}
+                  </div>
+                )}
+
+                <p className="text-secondary small mb-0">
+                  Create a new wage schedule effective from a future or new date. Historical Daily Man-Hours budgets keep using their prior effective rates.
+                </p>
+
+                <div>
+                  <label className="form-label small fw-semibold mb-1">Effective From</label>
+                  <input
+                    type="date"
+                    className="form-control form-control-sm"
+                    disabled={modalBusy}
+                    value={effModal.effectiveFrom}
+                    onChange={(e) =>
+                      setEffModal({ ...effModal, effectiveFrom: e.target.value })
+                    }
+                  />
+                </div>
+
+                <div>
+                  <label className="form-label small fw-semibold mb-1">
+                    Copy Rates From
+                  </label>
+                  <select
+                    className="form-select form-select-sm"
+                    disabled={modalBusy}
+                    value={effModal.cloneFromVersionId}
+                    onChange={(e) =>
+                      setEffModal({ ...effModal, cloneFromVersionId: e.target.value })
+                    }
+                  >
+                    <option value="">Start from blank (₱0.00)</option>
+                    {tierVersions.map((v) => (
+                      <option key={v.versionId} value={String(v.versionId)}>
+                        Eff. {v.effectiveFrom}
+                        {v.notes ? ` — ${v.notes}` : ''}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="form-label small fw-semibold mb-1">
+                    Notes <span className="text-secondary fw-normal">(optional)</span>
+                  </label>
+                  <input
+                    type="text"
+                    className="form-control form-control-sm"
+                    maxLength={250}
+                    placeholder="e.g. 2027 NCR Minimum Wage Order"
+                    disabled={modalBusy}
+                    value={effModal.notes}
+                    onChange={(e) =>
+                      setEffModal({ ...effModal, notes: e.target.value })
+                    }
+                  />
+                </div>
+              </div>
+
+              <div className="modal-footer mp-modal-footer rounded-bottom-4 py-2">
+                <button
+                  type="button"
+                  className="btn btn-sm btn-outline-secondary"
+                  disabled={modalBusy}
+                  onClick={() => setEffModal({ open: false })}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  disabled={modalBusy || !effModal.effectiveFrom}
+                  onClick={() => void handleSubmitEffectiveDateModal()}
+                >
+                  {modalBusy ? 'Creating...' : 'Create Rate Version'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

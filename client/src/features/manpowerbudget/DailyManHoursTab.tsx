@@ -4,8 +4,8 @@ import {
   CheckCircle2,
   FileSpreadsheet,
   Lock,
+  Monitor,
   RefreshCw,
-  Save,
   Unlock,
 } from 'lucide-react';
 import {
@@ -14,12 +14,9 @@ import {
 } from '../../components/common/StoreSearchSelect';
 import {
   MONTH_OPTIONS,
-  evaluateClientCsStatus,
   fetchDailyBudget,
   formatPct,
   formatPhp,
-  round2,
-  saveDailyBudgetApi,
   setMonthLockApi,
   type CsStatus,
   type DailyBudgetResponse,
@@ -36,7 +33,6 @@ interface DailyManHoursTabProps {
   onChangeYear: (year: number) => void;
   onChangeMonth: (month: number) => void;
   canEdit: boolean;
-  onSaved?: () => void;
 }
 
 type GridMode = 'compact' | 'detailed';
@@ -58,15 +54,11 @@ export function DailyManHoursTab({
   onChangeYear,
   onChangeMonth,
   canEdit,
-  onSaved,
 }: DailyManHoursTabProps) {
   const [data, setData] = useState<DailyBudgetResponse | null>(null);
-  const [mrDraft, setMrDraft] = useState<Record<string, number>>({});
-  const [remarksDraft, setRemarksDraft] = useState<Record<string, string>>({});
   const [gridMode, setGridMode] = useState<GridMode>('compact');
   const [loading, setLoading] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [dirty, setDirty] = useState(false);
+  const [lockBusy, setLockBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
@@ -74,21 +66,6 @@ export function DailyManHoursTab({
     const current = new Date().getFullYear();
     return [current - 2, current - 1, current, current + 1];
   }, []);
-
-  function hydrateDrafts(res: DailyBudgetResponse) {
-    const nextMr: Record<string, number> = {};
-    const nextRemarks: Record<string, string> = {};
-    for (const day of res.days) {
-      nextRemarks[day.budgetDate] = day.remarks;
-      for (const pos of res.positions) {
-        const cell = day.cells[pos.positionCode];
-        nextMr[`${day.budgetDate}|${pos.positionCode}`] = cell?.headcountMr ?? 0;
-      }
-    }
-    setMrDraft(nextMr);
-    setRemarksDraft(nextRemarks);
-    setDirty(false);
-  }
 
   async function loadDaily() {
     if (!selectedStore) return;
@@ -98,7 +75,6 @@ export function DailyManHoursTab({
     try {
       const res = await fetchDailyBudget(token, selectedStore, year, month);
       setData(res);
-      hydrateDrafts(res);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load Daily Man-Hours Budget.');
     } finally {
@@ -111,233 +87,26 @@ export function DailyManHoursTab({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedStore, year, month, token]);
 
-  function updateCellMr(budgetDate: string, positionCode: string, value: number) {
-    const clean = Math.max(0, Math.floor(Number(value) || 0));
-    setMrDraft((prev) => ({ ...prev, [`${budgetDate}|${positionCode}`]: clean }));
-    setDirty(true);
-    setSuccessMsg(null);
-  }
-
-  function updateDayRemark(budgetDate: string, value: string) {
-    setRemarksDraft((prev) => ({ ...prev, [budgetDate]: value }));
-    setDirty(true);
-    setSuccessMsg(null);
-  }
-
-  // Live recalculated view using current drafts
-  const liveView = useMemo(() => {
-    if (!data) return null;
-    const targetCsPct = data.summary.targetCsPct;
-    const posTotalsMap = new Map<
-      string,
-      {
-        positionCode: string;
-        totalMr: number;
-        totalMh: number;
-        totalCsPhp: number;
-        plantillaCount: number;
-        existingCount: number;
-        isOver26Mandays: boolean;
-        isUnderEncodedMandays: boolean;
-      }
-    >();
-
-    for (const pos of data.positions) {
-      const sample = data.days[0]?.cells[pos.positionCode];
-      posTotalsMap.set(pos.positionCode, {
-        positionCode: pos.positionCode,
-        totalMr: 0,
-        totalMh: 0,
-        totalCsPhp: 0,
-        plantillaCount: sample?.plantillaCount ?? 0,
-        existingCount: sample?.existingCount ?? 0,
-        isOver26Mandays: false,
-        isUnderEncodedMandays: false,
-      });
-    }
-
-    let matchedDaysCsPhp = 0;
-    let matchedDaysNetSales = 0;
-    let fullMonthScheduledCsPhp = 0;
-    let fullMonthMh = 0;
-    let totalActualNetSales = 0;
-    let encodedSalesDays = 0;
-    let totalSalesDays = 0;
-    let unencodedSalesDays = 0;
-    let exceedsPlantillaCells = 0;
-
-    const days = data.days.map((day) => {
-      let dayMr = 0;
-      let dayMh = 0;
-      let dayCs = 0;
-      let dayExceeds = 0;
-      const nextCells: DailyBudgetResponse['days'][number]['cells'] = {};
-
-      for (const pos of data.positions) {
-        const orig = day.cells[pos.positionCode];
-        const headcountMr =
-          mrDraft[`${day.budgetDate}|${pos.positionCode}`] ?? orig?.headcountMr ?? 0;
-        const shiftHours = orig?.shiftHours ?? 9;
-        const dailyRate = orig?.dailyRate ?? 0;
-        const manHours = round2(headcountMr * shiftHours);
-        const csPhp = round2(headcountMr * dailyRate);
-        const plantillaCount = orig?.plantillaCount ?? 0;
-        const existingCount = orig?.existingCount ?? 0;
-        const exceedsPlantilla =
-          headcountMr > 0 &&
-          ((plantillaCount > 0 && headcountMr > plantillaCount) ||
-            (plantillaCount === 0 && existingCount > 0 && headcountMr > existingCount));
-
-        if (exceedsPlantilla) {
-          dayExceeds += 1;
-          exceedsPlantillaCells += 1;
-        }
-
-        dayMr += headcountMr;
-        dayMh = round2(dayMh + manHours);
-        dayCs = round2(dayCs + csPhp);
-
-        const pt = posTotalsMap.get(pos.positionCode);
-        if (pt) {
-          pt.totalMr += headcountMr;
-          pt.totalMh = round2(pt.totalMh + manHours);
-          pt.totalCsPhp = round2(pt.totalCsPhp + csPhp);
-        }
-
-        nextCells[pos.positionCode] = {
-          headcountMr,
-          shiftHours,
-          manHours,
-          dailyRate,
-          csPhp,
-          plantillaCount,
-          existingCount,
-          exceedsPlantilla,
-          sourceApp: orig?.sourceApp ?? null,
-        };
-      }
-
-      fullMonthScheduledCsPhp = round2(fullMonthScheduledCsPhp + dayCs);
-      fullMonthMh = round2(fullMonthMh + dayMh);
-      totalActualNetSales = round2(totalActualNetSales + day.actualNetSales);
-
-      const isUnencodedSalesDay = day.actualNetSales > 0 && dayMr === 0;
-      if (day.actualNetSales > 0) {
-        totalSalesDays += 1;
-        if (dayMr > 0) {
-          encodedSalesDays += 1;
-          matchedDaysCsPhp = round2(matchedDaysCsPhp + dayCs);
-          matchedDaysNetSales = round2(matchedDaysNetSales + day.actualNetSales);
-        } else {
-          unencodedSalesDays += 1;
-        }
-      }
-
-      const csPct = day.actualNetSales > 0 && dayMr > 0 ? dayCs / day.actualNetSales : null;
-
-      return {
-        ...day,
-        totalMr: dayMr,
-        totalMh: dayMh,
-        totalCsPhp: dayCs,
-        csPct,
-        csStatus: evaluateClientCsStatus(csPct, targetCsPct),
-        isUnencodedSalesDay,
-        exceedsPlantillaCount: dayExceeds,
-        remarks: remarksDraft[day.budgetDate] ?? day.remarks,
-        cells: nextCells,
-      };
-    });
-
-    const today = new Date();
-    const monthEnd = new Date(Date.UTC(year, month, 0));
-    const isCompletedMonth = monthEnd < new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate()));
-
-    const positionTotals = data.positions.map((p) => {
-      const pt = posTotalsMap.get(p.positionCode)!;
-      pt.isOver26Mandays = pt.existingCount > 0 && pt.totalMr > pt.existingCount * 26;
-      pt.isUnderEncodedMandays =
-        isCompletedMonth && pt.existingCount > 0 && pt.totalMr < pt.existingCount * 20;
-      return pt;
-    });
-
-    const mtdCsPct = matchedDaysNetSales > 0 ? matchedDaysCsPhp / matchedDaysNetSales : null;
-
-    return {
-      positions: data.positions,
-      summary: {
-        ...data.summary,
-        matchedDaysCsPhp,
-        matchedDaysNetSales,
-        mtdCsPct,
-        mtdCsStatus: evaluateClientCsStatus(mtdCsPct, targetCsPct),
-        fullMonthScheduledCsPhp,
-        fullMonthMh,
-        totalActualNetSales,
-        encodedSalesDays,
-        totalSalesDays,
-        unencodedSalesDays,
-        exceedsPlantillaCells,
-      },
-      days,
-      positionTotals,
-    };
-  }, [data, mrDraft, remarksDraft, year, month]);
-
   const mandayWarnings = useMemo(() => {
-    if (!liveView) return [];
-    const posMap = new Map(liveView.positions.map((p) => [p.positionCode, p.shortLabel]));
+    if (!data) return [];
+    const posMap = new Map(data.positions.map((p) => [p.positionCode, p.shortLabel]));
     const warnings: string[] = [];
-    for (const pt of liveView.positionTotals) {
+    for (const pt of data.positionTotals) {
       const label = posMap.get(pt.positionCode) ?? pt.positionCode;
       if (pt.isOver26Mandays) {
         warnings.push(`${label}: ${pt.totalMr} man-days > ${pt.existingCount * 26} (Existing × 26)`);
       } else if (pt.isUnderEncodedMandays) {
-        warnings.push(`${label}: ${pt.totalMr} man-days < ${pt.existingCount * 20} (possible under-encoding)`);
+        warnings.push(
+          `${label}: ${pt.totalMr} man-days < ${pt.existingCount * 20} (possible under-encoding)`
+        );
       }
     }
     return warnings;
-  }, [liveView]);
-
-  async function handleSave() {
-    if (!liveView || !canEdit) return;
-    setSaving(true);
-    setError(null);
-    setSuccessMsg(null);
-    try {
-      const entries: Array<{ budgetDate: string; positionCode: string; headcountMr: number }> = [];
-      const remarks: Array<{ budgetDate: string; remarks: string }> = [];
-      for (const day of liveView.days) {
-        remarks.push({ budgetDate: day.budgetDate, remarks: day.remarks });
-        for (const pos of liveView.positions) {
-          entries.push({
-            budgetDate: day.budgetDate,
-            positionCode: pos.positionCode,
-            headcountMr: day.cells[pos.positionCode]?.headcountMr ?? 0,
-          });
-        }
-      }
-      const res = await saveDailyBudgetApi(token, {
-        locationName: liveView.summary.locationName,
-        year,
-        month,
-        entries,
-        remarks,
-      });
-      setData(res.data);
-      hydrateDrafts(res.data);
-      setSuccessMsg('Daily Man-Hours schedule saved.');
-      onSaved?.();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to save schedule.');
-    } finally {
-      setSaving(false);
-    }
-  }
+  }, [data]);
 
   async function handleToggleDesktopLock(nextLocked: boolean | null) {
     if (!selectedStore || !canEdit) return;
-    setSaving(true);
+    setLockBusy(true);
     setError(null);
     try {
       const res = await setMonthLockApi(token, {
@@ -363,11 +132,11 @@ export function DailyManHoursTab({
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to update Desktop lock.');
     } finally {
-      setSaving(false);
+      setLockBusy(false);
     }
   }
 
-  const summary = liveView?.summary;
+  const summary = data?.summary;
 
   return (
     <div className="d-flex flex-column gap-3">
@@ -455,7 +224,7 @@ export function DailyManHoursTab({
         </div>
       </div>
 
-      {/* Main Controls & Grid Panel */}
+      {/* Main Controls & Read-Only Grid Panel */}
       <div className="mp-panel">
         <div className="mp-panel-header">
           <div className="d-flex flex-wrap align-items-center gap-2">
@@ -521,12 +290,19 @@ export function DailyManHoursTab({
           </div>
 
           <div className="d-flex flex-wrap align-items-center gap-2">
+            <span
+              className="mp-pill mp-pill-neutral"
+              title="Daily Man-Hours (MR) is encoded exclusively in oracle-reporting-tool-desktop."
+            >
+              <Monitor size={12} /> Desktop Encoded · Read-only
+            </span>
+
             {canEdit && summary && (
               <div className="btn-group btn-group-sm">
                 <button
                   type="button"
                   className="btn btn-outline-secondary d-inline-flex align-items-center gap-1"
-                  disabled={saving}
+                  disabled={lockBusy}
                   onClick={() => void handleToggleDesktopLock(!summary.isLockedForDesktop)}
                   title="Toggle whether oracle-reporting-tool-desktop can encode this month"
                 >
@@ -537,7 +313,7 @@ export function DailyManHoursTab({
                   <button
                     type="button"
                     className="btn btn-outline-secondary"
-                    disabled={saving}
+                    disabled={lockBusy}
                     onClick={() => void handleToggleDesktopLock(null)}
                     title="Revert to automatic month-end lock rule"
                   >
@@ -552,6 +328,7 @@ export function DailyManHoursTab({
               className="btn btn-sm btn-outline-secondary d-inline-flex align-items-center gap-1"
               onClick={() => void loadDaily()}
               disabled={loading || !selectedStore}
+              title="Refresh Daily Man-Hours"
             >
               <RefreshCw size={13} />
             </button>
@@ -559,24 +336,12 @@ export function DailyManHoursTab({
             <button
               type="button"
               className="btn btn-sm btn-outline-success d-inline-flex align-items-center gap-1"
-              disabled={!liveView}
-              onClick={() => liveView && exportDailyBudgetToExcel(liveView)}
+              disabled={!data}
+              onClick={() => data && exportDailyBudgetToExcel(data)}
             >
               <FileSpreadsheet size={13} />
               Export
             </button>
-
-            {canEdit && (
-              <button
-                type="button"
-                className="btn btn-sm btn-primary d-inline-flex align-items-center gap-1"
-                disabled={saving || !dirty || !liveView}
-                onClick={() => void handleSave()}
-              >
-                <Save size={13} />
-                {saving ? 'Saving...' : 'Save Schedule'}
-              </button>
-            )}
           </div>
         </div>
 
@@ -609,7 +374,7 @@ export function DailyManHoursTab({
           </div>
         )}
 
-        {/* Daily Man-Hours Table */}
+        {/* Daily Man-Hours Table (Read-Only — Encoded via Desktop) */}
         <div className="mp-table-wrap">
           <table className="mp-table">
             <thead>
@@ -621,7 +386,7 @@ export function DailyManHoursTab({
                 <th className="mp-num">CS %</th>
                 <th className="mp-num">MH</th>
                 <th className="mp-num">Actual Sales</th>
-                {liveView?.positions.map((pos) =>
+                {data?.positions.map((pos) =>
                   gridMode === 'compact' ? (
                     <th key={pos.positionCode} className="mp-num" title={pos.positionName}>
                       {pos.shortLabel}
@@ -646,7 +411,7 @@ export function DailyManHoursTab({
                     Select a store to view its Daily Man-Hours Budget.
                   </td>
                 </tr>
-              ) : loading && !liveView ? (
+              ) : loading && !data ? (
                 <tr>
                   <td colSpan={20} className="text-center py-5 text-secondary">
                     <span className="spinner-border spinner-border-sm me-2" />
@@ -654,7 +419,7 @@ export function DailyManHoursTab({
                   </td>
                 </tr>
               ) : (
-                liveView?.days.map((day) => (
+                data?.days.map((day) => (
                   <tr
                     key={day.budgetDate}
                     className={day.isUnencodedSalesDay ? 'mp-row-unencoded' : undefined}
@@ -687,7 +452,7 @@ export function DailyManHoursTab({
                       {day.actualNetSales > 0 ? formatPhp(day.actualNetSales, false) : '—'}
                     </td>
 
-                    {liveView.positions.map((pos) => {
+                    {data.positions.map((pos) => {
                       const cell = day.cells[pos.positionCode];
                       const mr = cell?.headcountMr ?? 0;
                       const cellCsPct =
@@ -708,15 +473,10 @@ export function DailyManHoursTab({
                           >
                             <input
                               type="number"
-                              min={0}
-                              step={1}
                               className="mp-num-input mp-num-input-sm"
-                              disabled={!canEdit}
+                              readOnly
                               value={mr}
-                              aria-label={`Day ${day.dayNum} ${pos.shortLabel} MR`}
-                              onChange={(e) =>
-                                updateCellMr(day.budgetDate, pos.positionCode, Number(e.target.value))
-                              }
+                              aria-label={`Day ${day.dayNum} ${pos.shortLabel} MR (read-only)`}
                             />
                           </td>
                         );
@@ -729,15 +489,10 @@ export function DailyManHoursTab({
                           >
                             <input
                               type="number"
-                              min={0}
-                              step={1}
                               className="mp-num-input mp-num-input-sm"
-                              disabled={!canEdit}
+                              readOnly
                               value={mr}
-                              aria-label={`Day ${day.dayNum} ${pos.shortLabel} MR`}
-                              onChange={(e) =>
-                                updateCellMr(day.budgetDate, pos.positionCode, Number(e.target.value))
-                              }
+                              aria-label={`Day ${day.dayNum} ${pos.shortLabel} MR (read-only)`}
                             />
                           </td>
                           <td className="mp-num text-secondary">{cell?.manHours ?? 0}</td>
@@ -759,12 +514,11 @@ export function DailyManHoursTab({
                     <td>
                       <input
                         type="text"
-                        maxLength={250}
                         className="form-control form-control-sm"
-                        disabled={!canEdit}
+                        readOnly
                         value={day.remarks}
-                        placeholder="Note..."
-                        onChange={(e) => updateDayRemark(day.budgetDate, e.target.value)}
+                        placeholder="—"
+                        aria-label={`Day ${day.dayNum} remarks (read-only)`}
                       />
                     </td>
                   </tr>
@@ -772,21 +526,21 @@ export function DailyManHoursTab({
               )}
             </tbody>
 
-            {liveView && (
+            {data && (
               <tfoot>
                 <tr>
                   <td className="mp-sticky-col">TOTAL</td>
-                  <td className="mp-num">{formatPhp(liveView.summary.fullMonthScheduledCsPhp, false)}</td>
+                  <td className="mp-num">{formatPhp(data.summary.fullMonthScheduledCsPhp, false)}</td>
                   <td className="mp-num" title="Matched-Days MTD CS%">
-                    {formatPct(liveView.summary.mtdCsPct)}
+                    {formatPct(data.summary.mtdCsPct)}
                   </td>
-                  <td className="mp-num">{liveView.summary.fullMonthMh}</td>
+                  <td className="mp-num">{data.summary.fullMonthMh}</td>
                   <td className="mp-num">
-                    {liveView.summary.totalActualNetSales > 0
-                      ? formatPhp(liveView.summary.totalActualNetSales, false)
+                    {data.summary.totalActualNetSales > 0
+                      ? formatPhp(data.summary.totalActualNetSales, false)
                       : '—'}
                   </td>
-                  {liveView.positionTotals.map((pt) =>
+                  {data.positionTotals.map((pt) =>
                     gridMode === 'compact' ? (
                       <td
                         key={pt.positionCode}
@@ -804,8 +558,8 @@ export function DailyManHoursTab({
                         <td className="mp-num">{formatPhp(pt.totalCsPhp, false)}</td>
                         <td className="mp-num">
                           {formatPct(
-                            liveView.summary.totalActualNetSales > 0 && pt.totalCsPhp > 0
-                              ? pt.totalCsPhp / liveView.summary.totalActualNetSales
+                            data.summary.totalActualNetSales > 0 && pt.totalCsPhp > 0
+                              ? pt.totalCsPhp / data.summary.totalActualNetSales
                               : null
                           )}
                         </td>
@@ -813,7 +567,7 @@ export function DailyManHoursTab({
                     )
                   )}
                   <td colSpan={2} className="text-secondary small">
-                    Matched MTD: {formatPct(liveView.summary.mtdCsPct)}
+                    Matched MTD: {formatPct(data.summary.mtdCsPct)}
                   </td>
                 </tr>
               </tfoot>

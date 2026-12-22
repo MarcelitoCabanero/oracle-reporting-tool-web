@@ -171,9 +171,13 @@ export function Sidebar({
 
   const showDashboardSection = canSee('dashboard') || canSee('finance-insight');
   const showReportsSection =
-    canSee('bom') || canSee('system-sales') || canSee('sales-target') || canSee('viber-sales');
+    canSee('bom') ||
+    canSee('system-sales') ||
+    canSee('sales-target') ||
+    canSee('viber-sales') ||
+    canSee('manpower-budget');
   const showMarketingSection = canSee('promotions') || canSee('menu-item');
-  const showFinanceSection = canSee('rof') || canSee('deposit') || canSee('manpower-budget');
+  const showFinanceSection = canSee('rof') || canSee('deposit');
   const showCommunicationsSection = canSee('announcements');
 
   return (
@@ -226,6 +230,9 @@ export function Sidebar({
             {canSee('viber-sales') && (
               <NavItem label="Viber Sales" page="viber-sales" icon={<ClipboardCheck size={18} />} activePage={activePage} collapsed={collapsed} onNavigate={onNavigate} />
             )}
+            {canSee('manpower-budget') && (
+              <NavItem label="Manpower Budget" page="manpower-budget" icon={<Users size={18} />} activePage={activePage} collapsed={collapsed} onNavigate={onNavigate} />
+            )}
           </SidebarSection>
         )}
 
@@ -253,16 +260,6 @@ export function Sidebar({
                 activePage={activePage}
                 collapsed={collapsed}
                 badgeCount={depositPendingBadge}
-                onNavigate={onNavigate}
-              />
-            )}
-            {canSee('manpower-budget') && (
-              <NavItem
-                label="Manpower Budget"
-                page="manpower-budget"
-                icon={<Users size={18} />}
-                activePage={activePage}
-                collapsed={collapsed}
                 onNavigate={onNavigate}
               />
             )}

@@ -219,7 +219,7 @@ export function OverviewRollupTab({
             {tierCodes.length > 1 && (
               <select
                 className="form-select form-select-sm"
-                style={{ width: 130 }}
+                style={{ width: 'auto', minWidth: 120 }}
                 value={tierFilter}
                 onChange={(e) => setTierFilter(e.target.value)}
                 aria-label="Filter wage tier"

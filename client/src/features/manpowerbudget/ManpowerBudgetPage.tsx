@@ -220,7 +220,6 @@ export function ManpowerBudgetPage() {
           onChangeYear={setYear}
           onChangeMonth={setMonth}
           canEdit={canEdit}
-          onSaved={() => void loadOverview()}
         />
       )}
 

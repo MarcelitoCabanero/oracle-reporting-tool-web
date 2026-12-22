@@ -267,10 +267,11 @@
   box-shadow: 0 0 0 2px rgba(255, 107, 26, 0.18);
 }
 
-.mp-num-input:disabled {
-  opacity: 0.65;
+.mp-num-input:disabled,
+.mp-num-input:read-only {
+  opacity: 0.72;
   background: var(--app-bg);
-  cursor: not-allowed;
+  cursor: default;
 }
 
 /* Jan-Dec CS% strip in Plantilla */
@@ -307,6 +308,28 @@
 [data-theme='dark'] .mp-tab-bar {
   background: #141a26;
   border-color: rgba(255, 255, 255, 0.08);
+}
+
+/* Rate Card Modals */
+.mp-modal-content {
+  background: var(--app-surface);
+  color: var(--text-primary);
+  border: 1px solid var(--border-color);
+}
+
+.mp-modal-footer {
+  background: var(--app-bg);
+  border-top: 1px solid var(--border-color);
+}
+
+[data-theme='dark'] .mp-modal-content {
+  background: #141a26;
+  border-color: rgba(255, 255, 255, 0.1);
+}
+
+[data-theme='dark'] .mp-modal-footer {
+  background: #1a2130;
+  border-top-color: rgba(255, 255, 255, 0.08);
 }
 
 @media (max-width: 992px) {
