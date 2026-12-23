@@ -776,8 +776,8 @@ salesTargetRouter.post('/analytics', async (req: AuthenticatedRequest, res) => {
     return;
   }
 
-  if (![1, 2, 3, 4].includes(qtrNum)) {
-    res.status(400).json({ error: 'targetQuarter must be 1, 2, 3, or 4.' });
+  if (![0, 1, 2, 3, 4].includes(qtrNum)) {
+    res.status(400).json({ error: 'targetQuarter must be 0 (Yearly), 1, 2, 3, or 4.' });
     return;
   }
 

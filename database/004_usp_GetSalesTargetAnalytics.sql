@@ -19,23 +19,23 @@ GO
    ========================================================================= */
 CREATE OR ALTER PROCEDURE [dbo].[usp_GetSalesTargetAnalytics]
     @TargetYear    INT,
-    @TargetQuarter TINYINT,
+    @TargetQuarter TINYINT,          -- 0 = Full Year (Jan-Dec), 1..4 = Q1..Q4
     @LocationName  VARCHAR(50) = NULL -- NULL or 'ALL' = all active/targeted stores
 AS
 BEGIN
     SET NOCOUNT ON;
 
-    IF @TargetQuarter NOT IN (1, 2, 3, 4)
+    IF @TargetQuarter NOT IN (0, 1, 2, 3, 4)
     BEGIN
-        RAISERROR('Invalid @TargetQuarter. Must be 1, 2, 3, or 4.', 16, 1);
+        RAISERROR('Invalid @TargetQuarter. Must be 0 (Full Year), 1, 2, 3, or 4.', 16, 1);
         RETURN;
     END
 
     IF @LocationName = 'ALL' OR LTRIM(RTRIM(@LocationName)) = ''
         SET @LocationName = NULL;
 
-    DECLARE @StartMonth TINYINT = ((@TargetQuarter - 1) * 3) + 1;
-    DECLARE @EndMonth   TINYINT = @StartMonth + 2;
+    DECLARE @StartMonth TINYINT = CASE WHEN @TargetQuarter = 0 THEN 1 ELSE ((@TargetQuarter - 1) * 3) + 1 END;
+    DECLARE @EndMonth   TINYINT = CASE WHEN @TargetQuarter = 0 THEN 12 ELSE @StartMonth + 2 END;
 
     DECLARE @TargetStartDate DATE = DATEFROMPARTS(@TargetYear, @StartMonth, 1);
     DECLARE @TargetEndDate   DATE = EOMONTH(DATEFROMPARTS(@TargetYear, @EndMonth, 1));
@@ -87,7 +87,7 @@ BEGIN
     LEFT JOIN [dbo].[tbl_sales_calendar_holiday] h
         ON h.HolidayDate = d.CalDate
        AND h.IsActive = 1
-    OPTION (MAXRECURSION 400);
+    OPTION (MAXRECURSION 500);
 
     -- Default Calendar Day Counts per Month in Target Quarter
     SELECT
@@ -122,7 +122,8 @@ BEGIN
         UNION ALL
         SELECT LocationID, LocationName, OrgLocationRef
         FROM [dbo].[tbl_sales_target_header]
-        WHERE TargetYear = @TargetYear AND TargetQuarter = @TargetQuarter
+        WHERE TargetYear = @TargetYear
+          AND (@TargetQuarter = 0 OR TargetQuarter = @TargetQuarter)
     ) src
     WHERE (@LocationName IS NULL OR src.LocationName = @LocationName)
     GROUP BY LocationName;
@@ -180,7 +181,7 @@ BEGIN
         h.TargetID,
         ISNULL(h.Status, 'UNSET') AS TargetStatus,
         @TargetYear AS TargetYear,
-        @TargetQuarter AS TargetQuarter,
+        CASE WHEN @TargetQuarter = 0 THEN CAST(((dmd.TargetMonth - 1) / 3) + 1 AS TINYINT) ELSE @TargetQuarter END AS TargetQuarter,
         dmd.TargetMonth,
         dmd.MonthName,
         ISNULL(m.TotalOperatingDays, dmd.TotalDays) AS TotalOperatingDays,
@@ -272,7 +273,7 @@ BEGIN
     LEFT JOIN [dbo].[tbl_sales_target_header] h
         ON h.LocationName = s.LocationName
        AND h.TargetYear = @TargetYear
-       AND h.TargetQuarter = @TargetQuarter
+       AND h.TargetQuarter = CASE WHEN @TargetQuarter = 0 THEN CAST(((dmd.TargetMonth - 1) / 3) + 1 AS TINYINT) ELSE @TargetQuarter END
     LEFT JOIN [dbo].[tbl_sales_target_monthly] m
         ON m.TargetID = h.TargetID
        AND m.TargetMonth = dmd.TargetMonth
@@ -347,7 +348,7 @@ BEGIN
     LEFT JOIN [dbo].[tbl_sales_target_header] h
         ON h.LocationName = s.LocationName
        AND h.TargetYear = @TargetYear
-       AND h.TargetQuarter = @TargetQuarter
+       AND h.TargetQuarter = CASE WHEN @TargetQuarter = 0 THEN CAST(((dmd.TargetMonth - 1) / 3) + 1 AS TINYINT) ELSE @TargetQuarter END
     LEFT JOIN [dbo].[tbl_sales_target_monthly] m
         ON m.TargetID = h.TargetID
        AND m.TargetMonth = dmd.TargetMonth
@@ -580,7 +581,7 @@ BEGIN
     LEFT JOIN [dbo].[vw_sales_target_detailed] vt
         ON vt.LocationName = s.LocationName
        AND vt.TargetYear = @TargetYear
-       AND vt.TargetQuarter = @TargetQuarter
+       AND vt.TargetQuarter = CASE WHEN @TargetQuarter = 0 THEN CAST(((dmd.TargetMonth - 1) / 3) + 1 AS TINYINT) ELSE @TargetQuarter END
        AND vt.TargetMonth = dmd.TargetMonth
        AND vt.CategoryCode = c.CategoryCode
     LEFT JOIN #CYCategoryActuals ca

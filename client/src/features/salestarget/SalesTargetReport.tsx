@@ -48,6 +48,7 @@ interface SalesTargetSavedSession {
   activeTab: SalesTargetTab;
   targetYear: number;
   targetQuarter: number;
+  analyticsQuarter: number; // 0 = Yearly (Jan-Dec), 1..4 = Q1..Q4
   selectedStore: string;
   analyticsStore: string;
   analyticsMonthFilter: number;
@@ -84,6 +85,21 @@ function formatPct(decimalVal: number, decimals = 2): string {
 
 function getQuarterMonths(quarter: number): Array<{ month: number; name: string }> {
   switch (quarter) {
+    case 0:
+      return [
+        { month: 1, name: 'January' },
+        { month: 2, name: 'February' },
+        { month: 3, name: 'March' },
+        { month: 4, name: 'April' },
+        { month: 5, name: 'May' },
+        { month: 6, name: 'June' },
+        { month: 7, name: 'July' },
+        { month: 8, name: 'August' },
+        { month: 9, name: 'September' },
+        { month: 10, name: 'October' },
+        { month: 11, name: 'November' },
+        { month: 12, name: 'December' },
+      ];
     case 1:
       return [
         { month: 1, name: 'January' },
@@ -155,9 +171,12 @@ export function SalesTargetReport() {
   const [analyticsStore, setAnalyticsStore] = useState<string>(
     () => savedSession.analyticsStore ?? 'ALL'
   );
+  const [analyticsQuarter, setAnalyticsQuarter] = useState<number>(
+    () => savedSession.analyticsQuarter ?? savedSession.targetQuarter ?? 1
+  ); // 0 = Yearly (Jan - Dec), 1..4 = Q1..Q4
   const [analyticsMonthFilter, setAnalyticsMonthFilter] = useState<number>(
     () => savedSession.analyticsMonthFilter ?? 0
-  ); // 0 = All 3 months
+  ); // 0 = All months in selected period
   const [analyticsSalesMetric, setAnalyticsSalesMetric] = useState<'net' | 'gross'>(
     () => savedSession.analyticsSalesMetric ?? 'net'
   );
@@ -173,6 +192,7 @@ export function SalesTargetReport() {
         activeTab,
         targetYear,
         targetQuarter,
+        analyticsQuarter,
         selectedStore,
         analyticsStore,
         analyticsMonthFilter,
@@ -186,6 +206,7 @@ export function SalesTargetReport() {
     activeTab,
     targetYear,
     targetQuarter,
+    analyticsQuarter,
     selectedStore,
     analyticsStore,
     analyticsMonthFilter,
@@ -697,7 +718,7 @@ export function SalesTargetReport() {
         headers: authHeaders,
         body: JSON.stringify({
           targetYear,
-          targetQuarter,
+          targetQuarter: analyticsQuarter,
           locationName: analyticsStore || 'ALL',
         }),
       });
@@ -720,7 +741,7 @@ export function SalesTargetReport() {
     } finally {
       setAnalyticsLoading(false);
     }
-  }, [analyticsStore, authHeaders, targetQuarter, targetYear]);
+  }, [analyticsQuarter, analyticsStore, authHeaders, targetYear]);
 
   useEffect(() => {
     if (activeTab === 'analytics') {
@@ -1784,17 +1805,22 @@ export function SalesTargetReport() {
 
               <div className="salestarget-filter-item is-quarter">
                 <label htmlFor="st-an-quarter" className="menuitem-filter-label">
-                  Quarter
+                  Period / Quarter
                 </label>
                 <select
                   id="st-an-quarter"
                   className="form-select form-select-sm"
-                  value={targetQuarter}
+                  value={analyticsQuarter}
                   onChange={(e) => {
-                    setTargetQuarter(Number(e.target.value));
+                    const nextQtr = Number(e.target.value);
+                    setAnalyticsQuarter(nextQtr);
+                    if (nextQtr >= 1 && nextQtr <= 4) {
+                      setTargetQuarter(nextQtr);
+                    }
                     setAnalyticsMonthFilter(0);
                   }}
                 >
+                  <option value={0}>Yearly (Jan – Dec)</option>
                   <option value={1}>Q1 (Jan – Mar)</option>
                   <option value={2}>Q2 (Apr – Jun)</option>
                   <option value={3}>Q3 (Jul – Sep)</option>
@@ -1812,8 +1838,12 @@ export function SalesTargetReport() {
                   value={analyticsMonthFilter}
                   onChange={(e) => setAnalyticsMonthFilter(Number(e.target.value))}
                 >
-                  <option value={0}>All 3 Months (Q{targetQuarter})</option>
-                  {getQuarterMonths(targetQuarter).map((m) => (
+                  <option value={0}>
+                    {analyticsQuarter === 0
+                      ? 'All 12 Months (Full Year)'
+                      : `All 3 Months (Q${analyticsQuarter})`}
+                  </option>
+                  {getQuarterMonths(analyticsQuarter).map((m) => (
                     <option key={m.month} value={m.month}>
                       {m.name}
                     </option>
@@ -1867,12 +1897,12 @@ export function SalesTargetReport() {
                   className="btn rof-export-btn rof-export-btn-excel salestarget-action-btn"
                   disabled={filteredAnalyticsSummary.length === 0}
                   onClick={() => {
-                    const selectedMonthObj = getQuarterMonths(targetQuarter).find(
+                    const selectedMonthObj = getQuarterMonths(analyticsQuarter).find(
                       (m) => m.month === analyticsMonthFilter
                     );
                     exportAnalyticsToExcel({
                       targetYear,
-                      targetQuarter,
+                      targetQuarter: analyticsQuarter,
                       locationName: analyticsStore || 'ALL',
                       monthLabel: selectedMonthObj?.name,
                       salesMetric: analyticsSalesMetric,

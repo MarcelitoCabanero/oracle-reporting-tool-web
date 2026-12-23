@@ -1349,9 +1349,14 @@ export function exportAnalyticsToExcel(params: {
   const wb = XLSX.utils.book_new();
   const sheetPlans: SheetStylePlan[] = [];
   const metricLabel = params.salesMetric === 'gross' ? 'Gross Sales' : 'Net Sales';
+  const isYearly = params.targetQuarter === 0;
   const periodLabel = params.monthLabel
-    ? `${params.monthLabel} (Q${params.targetQuarter} ${params.targetYear})`
-    : `All 3 Months — Q${params.targetQuarter} ${params.targetYear}`;
+    ? isYearly
+      ? `${params.monthLabel} (${params.targetYear})`
+      : `${params.monthLabel} (Q${params.targetQuarter} ${params.targetYear})`
+    : isYearly
+      ? `Yearly (All 12 Months) — ${params.targetYear}`
+      : `All 3 Months — Q${params.targetQuarter} ${params.targetYear}`;
   const storeScopeLabel =
     params.locationName === 'ALL' ? 'ALL STORES (Consolidated)' : params.locationName;
 
@@ -1398,7 +1403,7 @@ export function exportAnalyticsToExcel(params: {
     rows.push(
       padRow(
         [
-          `J.CO DONUTS & COFFEE — QUARTERLY SALES TARGET VS. ACTUAL ANALYTICS (${periodLabel})`,
+          `J.CO DONUTS & COFFEE — ${isYearly ? 'YEARLY' : 'QUARTERLY'} SALES TARGET VS. ACTUAL ANALYTICS (${periodLabel})`,
         ],
         colsCount
       )
@@ -2070,9 +2075,10 @@ export function exportAnalyticsToExcel(params: {
   }
 
   const safeLoc = (params.locationName || 'ALL').replace(/[^a-zA-Z0-9_-]/g, '_');
+  const periodSuffix = isYearly ? 'Yearly' : `Q${params.targetQuarter}`;
   applyStylesAndDownloadWorkbook(
     wb,
     sheetPlans,
-    `Sales_Target_Analytics_${safeLoc}_${params.targetYear}_Q${params.targetQuarter}.xlsx`
+    `Sales_Target_Analytics_${safeLoc}_${params.targetYear}_${periodSuffix}.xlsx`
   );
 }

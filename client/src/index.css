@@ -9203,13 +9203,13 @@ html[data-theme='dark'] .depo-staged-upload-pill {
 }
 
 .salestarget-filter-item.is-quarter {
-  flex: 0 1 152px;
-  min-width: 140px;
+  flex: 0 1 168px;
+  min-width: 155px;
 }
 
 .salestarget-filter-item.is-month {
-  flex: 0 1 168px;
-  min-width: 152px;
+  flex: 0 1 205px;
+  min-width: 185px;
 }
 
 .salestarget-filter-item.is-formula {
