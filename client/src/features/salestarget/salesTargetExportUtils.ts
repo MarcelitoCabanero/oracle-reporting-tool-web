@@ -20,6 +20,21 @@ export interface TargetCategoryMapping {
   IsActive: boolean;
 }
 
+export interface CategoryMixTemplateItem {
+  categoryCode: string;
+  weekdayMixPct: number;
+  weekendHdMixPct: number;
+  unitPriceDivisor?: number | null;
+}
+
+export interface CategoryMixTemplate {
+  templateId: number;
+  templateName: string;
+  ownerUsername: string;
+  modifiedDate: string | null;
+  items: CategoryMixTemplateItem[];
+}
+
 export interface CalendarMonthSummary {
   TargetYear: number;
   TargetQuarter?: number;

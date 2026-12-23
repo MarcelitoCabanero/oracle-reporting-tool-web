@@ -114,11 +114,15 @@ salesTargetRouter.get('/categories', async (_req, res) => {
 
 /**
  * PUT /api/reports/sales-target/categories
- * Updates default unit prices, default mix %, or UOM for target categories
+ * Updates default unit prices, default mix %, or UOM for target categories.
+ * Permitted for full-access roles and Area Managers.
  */
 salesTargetRouter.put('/categories', async (req: AuthenticatedRequest, res) => {
-  if (!hasAllStoreAccess(req.user)) {
-    res.status(403).json({ error: 'Only full-access roles can update global target categories.' });
+  const userRole = (req.user?.access ?? '').trim().toLowerCase();
+  if (!hasAllStoreAccess(req.user) && userRole !== 'area manager') {
+    res.status(403).json({
+      error: 'Only Area Manager or full-access roles can update target category defaults.',
+    });
     return;
   }
   const { categories } = req.body ?? {};
@@ -168,6 +172,270 @@ salesTargetRouter.put('/categories', async (req: AuthenticatedRequest, res) => {
   } catch (error) {
     console.error('Error updating Sales Target categories:', error);
     res.status(500).json({ error: 'Failed to update sales target categories.' });
+  }
+});
+
+/**
+ * GET /api/reports/sales-target/mix-templates
+ * Returns private Category % Mix templates belonging strictly to the authenticated user.
+ */
+salesTargetRouter.get('/mix-templates', async (req: AuthenticatedRequest, res) => {
+  const ownerLocationId = req.user?.locationId;
+  if (!ownerLocationId) {
+    res.status(401).json({ error: 'Authenticated user identity is required.' });
+    return;
+  }
+
+  try {
+    const pool = await getPool();
+    const [tplRes, itemRes] = await Promise.all([
+      pool
+        .request()
+        .input('OwnerLocationID', sql.Int, ownerLocationId)
+        .query(`
+          SELECT
+            TemplateID,
+            OwnerLocationID,
+            OwnerUsername,
+            TemplateName,
+            CreatedDate,
+            ModifiedDate
+          FROM dbo.tbl_sales_target_mix_template
+          WHERE OwnerLocationID = @OwnerLocationID
+          ORDER BY TemplateName ASC, TemplateID ASC
+        `),
+      pool
+        .request()
+        .input('OwnerLocationID', sql.Int, ownerLocationId)
+        .query(`
+          SELECT
+            i.TemplateID,
+            i.CategoryCode,
+            i.WeekdayMixPct,
+            i.WeekendHdMixPct,
+            i.UnitPriceDivisor
+          FROM dbo.tbl_sales_target_mix_template_item i
+          INNER JOIN dbo.tbl_sales_target_mix_template t
+            ON t.TemplateID = i.TemplateID
+          WHERE t.OwnerLocationID = @OwnerLocationID
+          ORDER BY i.TemplateID ASC, i.CategoryCode ASC
+        `),
+    ]);
+
+    const itemsByTemplate = new Map<
+      number,
+      Array<{
+        categoryCode: string;
+        weekdayMixPct: number;
+        weekendHdMixPct: number;
+        unitPriceDivisor: number | null;
+      }>
+    >();
+    for (const row of itemRes.recordset) {
+      const tid = Number(row.TemplateID);
+      const list = itemsByTemplate.get(tid) ?? [];
+      list.push({
+        categoryCode: String(row.CategoryCode),
+        weekdayMixPct: Number(row.WeekdayMixPct ?? 0),
+        weekendHdMixPct: Number(row.WeekendHdMixPct ?? 0),
+        unitPriceDivisor: row.UnitPriceDivisor != null ? Number(row.UnitPriceDivisor) : null,
+      });
+      itemsByTemplate.set(tid, list);
+    }
+
+    const templates = tplRes.recordset.map((t) => ({
+      templateId: Number(t.TemplateID),
+      templateName: String(t.TemplateName),
+      ownerUsername: String(t.OwnerUsername),
+      modifiedDate: t.ModifiedDate ? new Date(t.ModifiedDate).toISOString() : null,
+      items: itemsByTemplate.get(Number(t.TemplateID)) ?? [],
+    }));
+
+    res.json({ templates });
+  } catch (error) {
+    console.error('Error fetching Sales Target mix templates:', error);
+    res.status(500).json({ error: 'Failed to retrieve category mix templates.' });
+  }
+});
+
+/**
+ * POST /api/reports/sales-target/mix-templates
+ * Creates or updates a private Category % Mix template owned by the authenticated user.
+ */
+salesTargetRouter.post('/mix-templates', async (req: AuthenticatedRequest, res) => {
+  const ownerLocationId = req.user?.locationId;
+  const ownerUsername = req.user?.username ?? 'system';
+  const userRole = (req.user?.access ?? '').trim().toLowerCase();
+
+  if (!ownerLocationId) {
+    res.status(401).json({ error: 'Authenticated user identity is required.' });
+    return;
+  }
+
+  if (!hasAllStoreAccess(req.user) && userRole !== 'area manager') {
+    res.status(403).json({
+      error: 'Only Area Manager or full-access roles can save category mix templates.',
+    });
+    return;
+  }
+
+  const { templateId, templateName, items } = req.body ?? {};
+  const cleanName = String(templateName ?? '').trim();
+  if (!cleanName || cleanName.length > 100) {
+    res.status(400).json({ error: 'Template name is required (max 100 characters).' });
+    return;
+  }
+
+  if (!Array.isArray(items) || items.length === 0) {
+    res.status(400).json({ error: 'At least one category mix item is required.' });
+    return;
+  }
+
+  try {
+    const pool = await getPool();
+    const transaction = new sql.Transaction(pool);
+    await transaction.begin();
+
+    try {
+      let resolvedTemplateId: number;
+
+      if (templateId) {
+        const updateRes = await new sql.Request(transaction)
+          .input('TemplateID', sql.Int, Number(templateId))
+          .input('OwnerLocationID', sql.Int, ownerLocationId)
+          .input('TemplateName', sql.VarChar(100), cleanName)
+          .query(`
+            UPDATE dbo.tbl_sales_target_mix_template
+            SET TemplateName = @TemplateName,
+                ModifiedDate = GETDATE()
+            WHERE TemplateID = @TemplateID
+              AND OwnerLocationID = @OwnerLocationID;
+            SELECT @@ROWCOUNT AS Affected;
+          `);
+
+        if (!updateRes.recordset[0]?.Affected) {
+          await transaction.rollback();
+          res.status(404).json({ error: 'Template not found or not owned by your account.' });
+          return;
+        }
+        resolvedTemplateId = Number(templateId);
+      } else {
+        const upsertRes = await new sql.Request(transaction)
+          .input('OwnerLocationID', sql.Int, ownerLocationId)
+          .input('OwnerUsername', sql.VarChar(100), ownerUsername)
+          .input('TemplateName', sql.VarChar(100), cleanName)
+          .query(`
+            MERGE INTO dbo.tbl_sales_target_mix_template AS target
+            USING (
+              SELECT @OwnerLocationID AS OwnerLocationID, @TemplateName AS TemplateName
+            ) AS source
+            ON target.OwnerLocationID = source.OwnerLocationID
+               AND target.TemplateName = source.TemplateName
+            WHEN MATCHED THEN
+              UPDATE SET ModifiedDate = GETDATE()
+            WHEN NOT MATCHED THEN
+              INSERT (OwnerLocationID, OwnerUsername, TemplateName)
+              VALUES (@OwnerLocationID, @OwnerUsername, @TemplateName);
+
+            SELECT TemplateID
+            FROM dbo.tbl_sales_target_mix_template
+            WHERE OwnerLocationID = @OwnerLocationID
+              AND TemplateName = @TemplateName;
+          `);
+        resolvedTemplateId = Number(upsertRes.recordset[0].TemplateID);
+      }
+
+      // Replace template category items cleanly
+      await new sql.Request(transaction)
+        .input('TemplateID', sql.Int, resolvedTemplateId)
+        .query(`DELETE FROM dbo.tbl_sales_target_mix_template_item WHERE TemplateID = @TemplateID`);
+
+      for (const item of items) {
+        const code = String(item.categoryCode ?? '').trim();
+        if (!code) continue;
+        const wdPct = Math.max(0, Math.min(1, Number(item.weekdayMixPct ?? 0)));
+        const wePct = Math.max(0, Math.min(1, Number(item.weekendHdMixPct ?? 0)));
+        const rawPrice = item.unitPriceDivisor;
+        const unitPrice =
+          rawPrice !== undefined && rawPrice !== null && Number(rawPrice) > 0
+            ? Number(rawPrice)
+            : null;
+
+        await new sql.Request(transaction)
+          .input('TemplateID', sql.Int, resolvedTemplateId)
+          .input('CategoryCode', sql.VarChar(30), code)
+          .input('WeekdayMixPct', sql.Decimal(9, 6), wdPct)
+          .input('WeekendHdMixPct', sql.Decimal(9, 6), wePct)
+          .input('UnitPriceDivisor', sql.Decimal(18, 4), unitPrice)
+          .query(`
+            INSERT INTO dbo.tbl_sales_target_mix_template_item
+              (TemplateID, CategoryCode, WeekdayMixPct, WeekendHdMixPct, UnitPriceDivisor)
+            VALUES
+              (@TemplateID, @CategoryCode, @WeekdayMixPct, @WeekendHdMixPct, @UnitPriceDivisor)
+          `);
+      }
+
+      await transaction.commit();
+      res.json({
+        message: `Template "${cleanName}" saved successfully.`,
+        templateId: resolvedTemplateId,
+      });
+    } catch (innerErr) {
+      await transaction.rollback();
+      throw innerErr;
+    }
+  } catch (error) {
+    console.error('Error saving Sales Target mix template:', error);
+    const msg = error instanceof Error ? error.message : 'Failed to save category mix template.';
+    const isDuplicate = msg.includes('UQ_tbl_sales_target_mix_template_OwnerName');
+    res.status(isDuplicate ? 409 : 500).json({
+      error: isDuplicate
+        ? `A template named "${cleanName}" already exists in your templates.`
+        : 'Failed to save category mix template.',
+    });
+  }
+});
+
+/**
+ * DELETE /api/reports/sales-target/mix-templates/:templateId
+ * Deletes a private Category % Mix template owned by the authenticated user.
+ */
+salesTargetRouter.delete('/mix-templates/:templateId', async (req: AuthenticatedRequest, res) => {
+  const ownerLocationId = req.user?.locationId;
+  const templateId = Number(req.params.templateId);
+
+  if (!ownerLocationId) {
+    res.status(401).json({ error: 'Authenticated user identity is required.' });
+    return;
+  }
+
+  if (!Number.isInteger(templateId) || templateId <= 0) {
+    res.status(400).json({ error: 'Valid templateId is required.' });
+    return;
+  }
+
+  try {
+    const pool = await getPool();
+    const delRes = await pool
+      .request()
+      .input('TemplateID', sql.Int, templateId)
+      .input('OwnerLocationID', sql.Int, ownerLocationId)
+      .query(`
+        DELETE FROM dbo.tbl_sales_target_mix_template
+        WHERE TemplateID = @TemplateID
+          AND OwnerLocationID = @OwnerLocationID;
+        SELECT @@ROWCOUNT AS Affected;
+      `);
+
+    if (!delRes.recordset[0]?.Affected) {
+      res.status(404).json({ error: 'Template not found or not owned by your account.' });
+      return;
+    }
+
+    res.json({ message: 'Template deleted successfully.' });
+  } catch (error) {
+    console.error('Error deleting Sales Target mix template:', error);
+    res.status(500).json({ error: 'Failed to delete category mix template.' });
   }
 });
 

@@ -4,7 +4,9 @@ import {
   BarChart3,
   Calendar,
   CheckCircle2,
+  Copy,
   FileSpreadsheet,
+  Pencil,
   Plus,
   RefreshCw,
   Save,
@@ -12,6 +14,7 @@ import {
   Sparkles,
   Store as StoreIcon,
   Target,
+  Trash2,
   TrendingUp,
   Users,
 } from 'lucide-react';
@@ -29,6 +32,7 @@ import {
   type AnalyticsWeekdayWeekendRow,
   type CalendarHolidayItem,
   type CalendarMonthSummary,
+  type CategoryMixTemplate,
   type CategorySuggestionRow,
   type EditableCategoryMix,
   type EditableMonthTarget,
@@ -39,7 +43,7 @@ import {
 } from './salesTargetExportUtils';
 
 type SalesTargetTab = 'worksheet' | 'analytics' | 'settings';
-type MixSourceMode = 'default' | 'historical';
+type MixSourceMode = 'default' | 'historical' | `template:${number}`;
 type SuggestionBasisOption = 'AUTO' | 'YOY_TREND' | 'BASIS_ADS';
 
 const SALES_TARGET_SESSION_KEY = 'oracle-session-sales-target';
@@ -141,6 +145,23 @@ export function SalesTargetReport() {
   const [stores, setStores] = useState<StoreSearchOption[]>([]);
   const [categoryMaster, setCategoryMaster] = useState<TargetCategoryMaster[]>([]);
   const [categoryMappings, setCategoryMappings] = useState<TargetCategoryMapping[]>([]);
+  const [mixTemplates, setMixTemplates] = useState<CategoryMixTemplate[]>([]);
+
+  // Private Category % Mix Template editor state (Calendar & Defaults tab)
+  const [editingTemplateId, setEditingTemplateId] = useState<number | null>(null);
+  const [templateFormOpen, setTemplateFormOpen] = useState<boolean>(false);
+  const [templateNameInput, setTemplateNameInput] = useState<string>('');
+  const [templateItemsDraft, setTemplateItemsDraft] = useState<
+    Array<{
+      categoryCode: string;
+      categoryName: string;
+      unitPriceDivisor: number;
+      weekdayMixPct: number;
+      weekendHdMixPct: number;
+    }>
+  >([]);
+  const [savingTemplate, setSavingTemplate] = useState<boolean>(false);
+  const [deletingTemplateId, setDeletingTemplateId] = useState<number | null>(null);
 
   // Shared Quarter / Store Filter state
   const [targetYear, setTargetYear] = useState<number>(() => savedSession.targetYear ?? 2026);
@@ -231,7 +252,19 @@ export function SalesTargetReport() {
     [token]
   );
 
-  // 1. Load Active Stores & Category Master on mount
+  // 1. Load Active Stores, Category Master & Private User Mix Templates on mount
+  const fetchMixTemplates = useCallback(async () => {
+    try {
+      const res = await fetch('/api/reports/sales-target/mix-templates', { headers: authHeaders });
+      if (res.ok) {
+        const data = (await res.json()) as { templates?: CategoryMixTemplate[] };
+        setMixTemplates(data.templates ?? []);
+      }
+    } catch (err) {
+      console.error('Failed to load private category mix templates:', err);
+    }
+  }, [authHeaders]);
+
   const fetchInitialData = useCallback(async () => {
     try {
       const [storesRes, catsRes] = await Promise.all([
@@ -256,10 +289,12 @@ export function SalesTargetReport() {
         setCategoryMaster(data.categories ?? []);
         setCategoryMappings(data.mappings ?? []);
       }
+
+      await fetchMixTemplates();
     } catch (err) {
       console.error('Failed to load initial Sales Target metadata:', err);
     }
-  }, [authHeaders, selectedStore]);
+  }, [authHeaders, fetchMixTemplates, selectedStore]);
 
   useEffect(() => {
     void fetchInitialData();
@@ -506,21 +541,39 @@ export function SalesTargetReport() {
           const wdPct = Number(mRow.SuggestedWeekdaySalesPct ?? 0.5);
           const wePct = Number((1 - wdPct).toFixed(6));
 
-          const cats: EditableCategoryMix[] = storeCats.map((cRow) => ({
-            categoryCode: cRow.CategoryCode,
-            categoryName: cRow.CategoryName,
-            qtyUom: cRow.QtyUOM,
-            sortOrder: Number(cRow.SortOrder),
-            unitPriceDivisor: Number(cRow.DefaultUnitPrice),
-            weekdayMixPct:
-              mixSourceMode === 'historical'
-                ? Number(cRow.SuggestedWeekdayMixPct)
-                : Number(cRow.DefaultMixPct),
-            weekendHdMixPct:
-              mixSourceMode === 'historical'
-                ? Number(cRow.SuggestedWeekendHdMixPct)
-                : Number(cRow.DefaultMixPct),
-          }));
+          const selectedTemplate = mixSourceMode.startsWith('template:')
+            ? mixTemplates.find(
+                (t) => t.templateId === Number(mixSourceMode.slice('template:'.length))
+              )
+            : null;
+
+          const cats: EditableCategoryMix[] = storeCats.map((cRow) => {
+            const tplItem = selectedTemplate?.items.find(
+              (i) => i.categoryCode === cRow.CategoryCode
+            );
+            return {
+              categoryCode: cRow.CategoryCode,
+              categoryName: cRow.CategoryName,
+              qtyUom: cRow.QtyUOM,
+              sortOrder: Number(cRow.SortOrder),
+              unitPriceDivisor:
+                selectedTemplate &&
+                tplItem?.unitPriceDivisor != null &&
+                Number(tplItem.unitPriceDivisor) > 0
+                  ? Number(tplItem.unitPriceDivisor)
+                  : Number(cRow.DefaultUnitPrice),
+              weekdayMixPct: selectedTemplate
+                ? Number(tplItem?.weekdayMixPct ?? 0)
+                : mixSourceMode === 'historical'
+                  ? Number(cRow.SuggestedWeekdayMixPct)
+                  : Number(cRow.DefaultMixPct),
+              weekendHdMixPct: selectedTemplate
+                ? Number(tplItem?.weekendHdMixPct ?? 0)
+                : mixSourceMode === 'historical'
+                  ? Number(cRow.SuggestedWeekendHdMixPct)
+                  : Number(cRow.DefaultMixPct),
+            };
+          });
 
           return {
             targetMonth: Number(mRow.TargetMonth),
@@ -587,6 +640,7 @@ export function SalesTargetReport() {
       buildBlankWorksheet,
       categoryMaster,
       mixSourceMode,
+      mixTemplates,
       selectedStore,
       targetQuarter,
       targetYear,
@@ -912,22 +966,239 @@ export function SalesTargetReport() {
     }
   };
 
+  // Live summary of active Default Mix % from tbl_sales_target_category for the dropdown label
+  const defaultMixSummary = useMemo(() => {
+    const active = categoryMaster
+      .filter((c) => c.IsActive)
+      .sort((a, b) => a.SortOrder - b.SortOrder);
+    const totalPct = active.reduce((sum, c) => sum + Number(c.DefaultMixPct || 0), 0);
+    const nonZeroParts = active
+      .filter((c) => Number(c.DefaultMixPct || 0) > 0)
+      .map((c) => `${Number((Number(c.DefaultMixPct) * 100).toFixed(2))}`);
+    return {
+      totalPct,
+      label:
+        nonZeroParts.length > 0
+          ? `Template Default (${nonZeroParts.join('/')})`
+          : 'Template Default (Category Defaults)',
+    };
+  }, [categoryMaster]);
+
+  const formatTemplateMixPreview = useCallback(
+    (tpl: CategoryMixTemplate): string => {
+      const activeSorted = categoryMaster
+        .filter((c) => c.IsActive)
+        .sort((a, b) => a.SortOrder - b.SortOrder);
+      const itemMap = new Map(tpl.items.map((i) => [i.categoryCode, i]));
+      const parts = activeSorted
+        .map((c) => Number(itemMap.get(c.CategoryCode)?.weekdayMixPct ?? 0))
+        .filter((v) => v > 0)
+        .map((v) => `${Number((v * 100).toFixed(2))}`);
+      return parts.length > 0 ? parts.join('/') : '0%';
+    },
+    [categoryMaster]
+  );
+
+  const openNewTemplateForm = () => {
+    const activeCats = categoryMaster
+      .filter((c) => c.IsActive)
+      .sort((a, b) => a.SortOrder - b.SortOrder);
+    setEditingTemplateId(null);
+    setTemplateNameInput('');
+    setTemplateItemsDraft(
+      activeCats.map((c) => ({
+        categoryCode: c.CategoryCode,
+        categoryName: c.CategoryName,
+        unitPriceDivisor: Number(c.DefaultUnitPrice || 0),
+        weekdayMixPct: Number(c.DefaultMixPct || 0),
+        weekendHdMixPct: Number(c.DefaultMixPct || 0),
+      }))
+    );
+    setTemplateFormOpen(true);
+  };
+
+  const openEditTemplateForm = (tpl: CategoryMixTemplate) => {
+    const activeCats = categoryMaster
+      .filter((c) => c.IsActive)
+      .sort((a, b) => a.SortOrder - b.SortOrder);
+    const itemMap = new Map(tpl.items.map((i) => [i.categoryCode, i]));
+    setEditingTemplateId(tpl.templateId);
+    setTemplateNameInput(tpl.templateName);
+    setTemplateItemsDraft(
+      activeCats.map((c) => {
+        const found = itemMap.get(c.CategoryCode);
+        return {
+          categoryCode: c.CategoryCode,
+          categoryName: c.CategoryName,
+          unitPriceDivisor:
+            found?.unitPriceDivisor != null && Number(found.unitPriceDivisor) > 0
+              ? Number(found.unitPriceDivisor)
+              : Number(c.DefaultUnitPrice || 0),
+          weekdayMixPct: Number(found?.weekdayMixPct ?? 0),
+          weekendHdMixPct: Number(found?.weekendHdMixPct ?? 0),
+        };
+      })
+    );
+    setTemplateFormOpen(true);
+  };
+
+  const handleSaveMixTemplate = async () => {
+    const cleanName = templateNameInput.trim();
+    if (!cleanName) {
+      setStatusBanner({ type: 'warning', message: 'Please enter a template name.' });
+      return;
+    }
+    setSavingTemplate(true);
+    setStatusBanner(null);
+    try {
+      const res = await fetch('/api/reports/sales-target/mix-templates', {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({
+          templateId: editingTemplateId ?? undefined,
+          templateName: cleanName,
+          items: templateItemsDraft.map((i) => ({
+            categoryCode: i.categoryCode,
+            unitPriceDivisor: i.unitPriceDivisor,
+            weekdayMixPct: i.weekdayMixPct,
+            weekendHdMixPct: i.weekendHdMixPct,
+          })),
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { error?: string; message?: string };
+      if (!res.ok) {
+        throw new Error(data.error || 'Failed to save category mix template.');
+      }
+      await fetchMixTemplates();
+      setTemplateFormOpen(false);
+      setEditingTemplateId(null);
+      setStatusBanner({
+        type: 'success',
+        message: data.message || `Saved private template "${cleanName}".`,
+      });
+    } catch (err) {
+      setStatusBanner({
+        type: 'danger',
+        message: err instanceof Error ? err.message : 'Failed to save category mix template.',
+      });
+    } finally {
+      setSavingTemplate(false);
+    }
+  };
+
+  const handleDeleteMixTemplate = async (tpl: CategoryMixTemplate) => {
+    setDeletingTemplateId(tpl.templateId);
+    setStatusBanner(null);
+    try {
+      const res = await fetch(`/api/reports/sales-target/mix-templates/${tpl.templateId}`, {
+        method: 'DELETE',
+        headers: authHeaders,
+      });
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) {
+        throw new Error(data.error || 'Failed to delete template.');
+      }
+      if (mixSourceMode === `template:${tpl.templateId}`) {
+        setMixSourceMode('default');
+      }
+      if (editingTemplateId === tpl.templateId) {
+        setTemplateFormOpen(false);
+        setEditingTemplateId(null);
+      }
+      await fetchMixTemplates();
+      setStatusBanner({
+        type: 'info',
+        message: `Deleted template "${tpl.templateName}".`,
+      });
+    } catch (err) {
+      setStatusBanner({
+        type: 'danger',
+        message: err instanceof Error ? err.message : 'Failed to delete template.',
+      });
+    } finally {
+      setDeletingTemplateId(null);
+    }
+  };
+
+  // Apply selected Template (or Default Mix) directly onto the open worksheet without overwriting Target Sales
+  const handleApplyMixToWorksheet = () => {
+    if (!worksheetTarget || mixSourceMode === 'historical') return;
+
+    const selectedTemplate = mixSourceMode.startsWith('template:')
+      ? mixTemplates.find(
+          (t) => t.templateId === Number(mixSourceMode.slice('template:'.length))
+        )
+      : null;
+
+    const masterMap = new Map(categoryMaster.map((c) => [c.CategoryCode, c]));
+    const tplMap = new Map(selectedTemplate?.items.map((i) => [i.categoryCode, i]) ?? []);
+
+    setWorksheetTarget((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        months: prev.months.map((m) => ({
+          ...m,
+          categories: m.categories.map((cat) => {
+            if (selectedTemplate) {
+              const item = tplMap.get(cat.categoryCode);
+              const master = masterMap.get(cat.categoryCode);
+              return {
+                ...cat,
+                unitPriceDivisor:
+                  item?.unitPriceDivisor != null && Number(item.unitPriceDivisor) > 0
+                    ? Number(item.unitPriceDivisor)
+                    : Number(master?.DefaultUnitPrice ?? cat.unitPriceDivisor),
+                weekdayMixPct: Number(item?.weekdayMixPct ?? 0),
+                weekendHdMixPct: Number(item?.weekendHdMixPct ?? 0),
+              };
+            }
+            const master = masterMap.get(cat.categoryCode);
+            const pct = Number(master?.DefaultMixPct ?? cat.weekdayMixPct);
+            return {
+              ...cat,
+              unitPriceDivisor: Number(master?.DefaultUnitPrice ?? cat.unitPriceDivisor),
+              weekdayMixPct: pct,
+              weekendHdMixPct: pct,
+            };
+          }),
+        })),
+      };
+    });
+
+    setStatusBanner({
+      type: 'success',
+      message: selectedTemplate
+        ? `Applied "${selectedTemplate.templateName}" category mix % & unit prices to all 3 months. Click "Save Quarter Target" to persist.`
+        : 'Applied Category Master Default mix % & unit prices to all 3 months. Click "Save Quarter Target" to persist.',
+    });
+  };
+
   const handleSaveCategoryMaster = async () => {
     setSavingCategories(true);
+    setStatusBanner(null);
     try {
       const res = await fetch('/api/reports/sales-target/categories', {
         method: 'PUT',
         headers: authHeaders,
         body: JSON.stringify({ categories: categoryMaster }),
       });
-      if (res.ok) {
-        setStatusBanner({
-          type: 'success',
-          message: 'Default category unit prices and mix percentages updated.',
-        });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(
+          (data as { error?: string }).error || 'Failed to save default category settings.'
+        );
       }
+      setStatusBanner({
+        type: 'success',
+        message: 'Default category unit prices and mix percentages updated.',
+      });
     } catch (err) {
       console.error('Failed to save categories:', err);
+      setStatusBanner({
+        type: 'danger',
+        message: err instanceof Error ? err.message : 'Failed to save default category settings.',
+      });
     } finally {
       setSavingCategories(false);
     }
@@ -1123,8 +1394,17 @@ export function SalesTargetReport() {
                   value={mixSourceMode}
                   onChange={(e) => setMixSourceMode(e.target.value as MixSourceMode)}
                 >
-                  <option value="default">Template Default (60/2/9/21/2/6)</option>
+                  <option value="default">{defaultMixSummary.label}</option>
                   <option value="historical">Store Historical Actual Mix %</option>
+                  {mixTemplates.length > 0 && (
+                    <optgroup label="My Saved Templates">
+                      {mixTemplates.map((tpl) => (
+                        <option key={tpl.templateId} value={`template:${tpl.templateId}`}>
+                          {tpl.templateName} ({formatTemplateMixPreview(tpl)})
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
                 </select>
               </div>
 
@@ -1170,6 +1450,18 @@ export function SalesTargetReport() {
                   <RefreshCw size={14} />
                   <span>Reload Saved</span>
                 </button>
+
+                {worksheetTarget && mixSourceMode !== 'historical' && (
+                  <button
+                    type="button"
+                    className="btn btn-outline-primary salestarget-action-btn"
+                    onClick={handleApplyMixToWorksheet}
+                    title="Apply the chosen Category % Mix template to all 3 months while keeping your current Target Sales"
+                  >
+                    <Copy size={14} />
+                    <span>Apply Selected Mix</span>
+                  </button>
+                )}
               </div>
 
               <div className="d-flex flex-wrap align-items-center gap-2">
@@ -2477,6 +2769,266 @@ export function SalesTargetReport() {
                         </td>
                       </tr>
                     ))}
+                  </tbody>
+                  <tfoot className="table-light">
+                    <tr>
+                      <td colSpan={4} className="ps-3 fw-bold text-end">
+                        Total Default Mix %
+                      </td>
+                      <td
+                        className={`pe-3 text-end fw-bold ${
+                          Math.abs(defaultMixSummary.totalPct - 1) < 0.005
+                            ? 'text-success'
+                            : 'text-danger'
+                        }`}
+                      >
+                        {formatPct(defaultMixSummary.totalPct, 2)}
+                      </td>
+                    </tr>
+                  </tfoot>
+                </table>
+              </div>
+            </div>
+
+            {/* Private Per-Area Manager Category % Mix Templates */}
+            <div className="card border rounded-4 shadow-sm bg-white mb-3">
+              <div className="card-header bg-white border-bottom py-3 d-flex align-items-center justify-content-between gap-2">
+                <div>
+                  <h5 className="h6 fw-bold mb-0">
+                    My Category % Mix Templates (Private)
+                  </h5>
+                  <small className="text-secondary">
+                    Create custom Unit Prices (₱), Weekday %, and Weekend/HD % presets for your stores. Only visible to your account.
+                  </small>
+                </div>
+                {!templateFormOpen && (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-primary d-flex align-items-center gap-1 flex-shrink-0"
+                    onClick={openNewTemplateForm}
+                  >
+                    <Plus size={14} />
+                    <span>New Template</span>
+                  </button>
+                )}
+              </div>
+
+              {templateFormOpen && (
+                <div className="card-body p-3 border-bottom bg-light">
+                  <div className="d-flex flex-wrap align-items-end justify-content-between gap-2 mb-3">
+                    <div className="flex-grow-1" style={{ minWidth: 200 }}>
+                      <label htmlFor="st-tpl-name" className="form-label small fw-semibold mb-1">
+                        {editingTemplateId ? 'Edit Template Name' : 'New Template Name'}
+                      </label>
+                      <input
+                        id="st-tpl-name"
+                        type="text"
+                        className="form-control form-control-sm"
+                        placeholder="e.g. Pastry & Pasta Store, Food Store, Kiosk..."
+                        maxLength={100}
+                        value={templateNameInput}
+                        onChange={(e) => setTemplateNameInput(e.target.value)}
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-outline-secondary d-flex align-items-center gap-1"
+                      onClick={() =>
+                        setTemplateItemsDraft((prev) =>
+                          prev.map((item) => ({
+                            ...item,
+                            weekendHdMixPct: item.weekdayMixPct,
+                          }))
+                        )
+                      }
+                      title="Copy Weekday % values into Weekend/HD %"
+                    >
+                      <Copy size={13} />
+                      <span>Copy WD → WE</span>
+                    </button>
+                  </div>
+
+                  <div className="table-responsive bg-white border rounded-3 mb-3">
+                    <table className="table table-sm align-middle mb-0" style={{ fontSize: '0.8rem' }}>
+                      <thead className="table-light">
+                        <tr>
+                          <th className="ps-3">Category</th>
+                          <th className="text-center" style={{ width: 125 }}>Unit Price (₱)</th>
+                          <th className="text-center" style={{ width: 130 }}>Weekday Mix %</th>
+                          <th className="text-center pe-3 bg-warning bg-opacity-10" style={{ width: 130 }}>
+                            Weekend/HD Mix %
+                          </th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {templateItemsDraft.map((item, idx) => (
+                          <tr key={item.categoryCode}>
+                            <td className="ps-3 fw-medium">{item.categoryName}</td>
+                            <td>
+                              <div className="input-group input-group-sm">
+                                <span className="input-group-text">₱</span>
+                                <input
+                                  type="number"
+                                  step="1"
+                                  min={0}
+                                  className="form-control text-end"
+                                  value={item.unitPriceDivisor}
+                                  onChange={(e) => {
+                                    const val = Math.max(0, Number(e.target.value));
+                                    setTemplateItemsDraft((prev) =>
+                                      prev.map((r, i) =>
+                                        i === idx ? { ...r, unitPriceDivisor: val } : r
+                                      )
+                                    );
+                                  }}
+                                />
+                              </div>
+                            </td>
+                            <td>
+                              <div className="input-group input-group-sm">
+                                <input
+                                  type="number"
+                                  step="0.5"
+                                  min={0}
+                                  max={100}
+                                  className="form-control text-end"
+                                  value={Number((item.weekdayMixPct * 100).toFixed(2))}
+                                  onChange={(e) => {
+                                    const val = Math.max(0, Number(e.target.value)) / 100;
+                                    setTemplateItemsDraft((prev) =>
+                                      prev.map((r, i) =>
+                                        i === idx ? { ...r, weekdayMixPct: val } : r
+                                      )
+                                    );
+                                  }}
+                                />
+                                <span className="input-group-text">%</span>
+                              </div>
+                            </td>
+                            <td className="pe-3 bg-warning bg-opacity-10">
+                              <div className="input-group input-group-sm">
+                                <input
+                                  type="number"
+                                  step="0.5"
+                                  min={0}
+                                  max={100}
+                                  className="form-control text-end"
+                                  value={Number((item.weekendHdMixPct * 100).toFixed(2))}
+                                  onChange={(e) => {
+                                    const val = Math.max(0, Number(e.target.value)) / 100;
+                                    setTemplateItemsDraft((prev) =>
+                                      prev.map((r, i) =>
+                                        i === idx ? { ...r, weekendHdMixPct: val } : r
+                                      )
+                                    );
+                                  }}
+                                />
+                                <span className="input-group-text">%</span>
+                              </div>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                      <tfoot className="table-light">
+                        {(() => {
+                          const wdSum = templateItemsDraft.reduce((s, r) => s + r.weekdayMixPct, 0);
+                          const weSum = templateItemsDraft.reduce((s, r) => s + r.weekendHdMixPct, 0);
+                          return (
+                            <tr>
+                              <td colSpan={2} className="ps-3 fw-bold text-end">Total Mix %</td>
+                              <td
+                                className={`text-end fw-bold pe-2 ${
+                                  Math.abs(wdSum - 1) < 0.005 ? 'text-success' : 'text-danger'
+                                }`}
+                              >
+                                {formatPct(wdSum, 2)}
+                              </td>
+                              <td
+                                className={`text-end fw-bold pe-3 ${
+                                  Math.abs(weSum - 1) < 0.005 ? 'text-success' : 'text-danger'
+                                }`}
+                              >
+                                {formatPct(weSum, 2)}
+                              </td>
+                            </tr>
+                          );
+                        })()}
+                      </tfoot>
+                    </table>
+                  </div>
+
+                  <div className="d-flex justify-content-end gap-2">
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-outline-secondary"
+                      disabled={savingTemplate}
+                      onClick={() => {
+                        setTemplateFormOpen(false);
+                        setEditingTemplateId(null);
+                      }}
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-success d-flex align-items-center gap-1 fw-semibold"
+                      disabled={savingTemplate || !templateNameInput.trim()}
+                      onClick={() => void handleSaveMixTemplate()}
+                    >
+                      <Save size={14} />
+                      <span>{savingTemplate ? 'Saving...' : 'Save Template'}</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              <div className="table-responsive">
+                <table className="table table-sm table-hover align-middle mb-0" style={{ fontSize: '0.82rem' }}>
+                  <thead className="table-light">
+                    <tr>
+                      <th className="ps-3">Template Name</th>
+                      <th>Mix % Preview (WD)</th>
+                      <th className="text-end pe-3" style={{ width: 130 }}>Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {mixTemplates.length === 0 ? (
+                      <tr>
+                        <td colSpan={3} className="text-center py-3 text-secondary small">
+                          No private templates yet. Click &ldquo;New Template&rdquo; to create presets for different store types.
+                        </td>
+                      </tr>
+                    ) : (
+                      mixTemplates.map((tpl) => (
+                        <tr key={tpl.templateId}>
+                          <td className="ps-3 fw-semibold">{tpl.templateName}</td>
+                          <td className="text-secondary font-monospace small">
+                            {formatTemplateMixPreview(tpl)}
+                          </td>
+                          <td className="text-end pe-3">
+                            <div className="d-inline-flex gap-1">
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-outline-secondary py-0 px-2"
+                                onClick={() => openEditTemplateForm(tpl)}
+                                title="Edit template"
+                              >
+                                <Pencil size={13} />
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-outline-danger py-0 px-2"
+                                disabled={deletingTemplateId === tpl.templateId}
+                                onClick={() => void handleDeleteMixTemplate(tpl)}
+                                title="Delete template"
+                              >
+                                <Trash2 size={13} />
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      ))
+                    )}
                   </tbody>
                 </table>
               </div>
