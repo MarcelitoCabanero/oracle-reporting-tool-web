@@ -552,6 +552,24 @@ BEGIN
         INNER JOIN #StoreCatWindow w
             ON w.LocationName = d.locationname
            AND d.businessdate BETWEEN w.CatWindowStart AND w.CatWindowEnd
+
+        UNION ALL
+
+        -- 9. MERCHANDISE (agg_daily_merchandise — hardware + eco bag + drip coffee)
+        SELECT
+            d.locationname,
+            d.businessdate,
+            'MERCHANDISE' AS CategoryCode,
+            ROUND((ISNULL(d.merchan_vat, 0) / 1.12) + (ISNULL(d.merchan_vatex, 0) / 1.12), 2) AS NetSales,
+            ISNULL(d.total_merchandise, 0) AS GrossSales,
+            CAST(
+                ISNULL(d.merchandise_qty, 0) + ISNULL(d.ecobag_qty, 0) + ISNULL(d.dripcoffee_qty, 0)
+                AS DECIMAL(18, 4)
+            ) AS QtySold
+        FROM [dbo].[agg_daily_merchandise] d
+        INNER JOIN #StoreCatWindow w
+            ON w.LocationName = d.locationname
+           AND d.businessdate BETWEEN w.CatWindowStart AND w.CatWindowEnd
     ),
     DailyMarked AS (
         SELECT

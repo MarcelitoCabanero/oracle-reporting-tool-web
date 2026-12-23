@@ -368,6 +368,7 @@ BEGIN
        - PASTRY_PASTA Qty = Total_pastries_qty (PCS)
        - FOOD Qty = total_food_qty (PCS)
        - BREWBOX Qty = brewbox_qty + brew1dzn_qty + brewjpops2dzn_qty + brewcombo_qty (BOXES)
+       - MERCHANDISE Qty = merchandise_qty + ecobag_qty + dripcoffee_qty (PCS)
        ===================================================================== */
     ;WITH DailyCYCatUnion AS (
         -- 1. DONUT
@@ -485,6 +486,23 @@ BEGIN
               AS DECIMAL(18, 4)
             ) AS QtySold
         FROM [dbo].[agg_daily_brewbox] d
+        INNER JOIN #ScopeStores s ON s.LocationName = d.locationname
+        WHERE d.businessdate BETWEEN @TargetStartDate AND @TargetEndDate
+
+        UNION ALL
+
+        -- 9. MERCHANDISE (agg_daily_merchandise — hardware + eco bag + drip coffee)
+        SELECT
+            d.locationname,
+            d.businessdate,
+            'MERCHANDISE' AS CategoryCode,
+            ROUND((ISNULL(d.merchan_vat, 0) / 1.12) + (ISNULL(d.merchan_vatex, 0) / 1.12), 2) AS NetSales,
+            ISNULL(d.total_merchandise, 0) AS GrossSales,
+            CAST(
+                ISNULL(d.merchandise_qty, 0) + ISNULL(d.ecobag_qty, 0) + ISNULL(d.dripcoffee_qty, 0)
+                AS DECIMAL(18, 4)
+            ) AS QtySold
+        FROM [dbo].[agg_daily_merchandise] d
         INNER JOIN #ScopeStores s ON s.LocationName = d.locationname
         WHERE d.businessdate BETWEEN @TargetStartDate AND @TargetEndDate
     )

@@ -277,6 +277,7 @@ export function SalesTargetReport() {
               { categoryCode: 'PASTRY_PASTA', categoryName: 'PASTRY PASTA', qtyUom: 'PCS', sortOrder: 6, unitPriceDivisor: 150, weekdayMixPct: 0.06, weekendHdMixPct: 0.06 },
               { categoryCode: 'FOOD', categoryName: 'FOOD', qtyUom: 'PCS', sortOrder: 7, unitPriceDivisor: 340, weekdayMixPct: 0, weekendHdMixPct: 0 },
               { categoryCode: 'BREWBOX', categoryName: 'BREWBOX', qtyUom: 'BOXES', sortOrder: 8, unitPriceDivisor: 650, weekdayMixPct: 0, weekendHdMixPct: 0 },
+              { categoryCode: 'MERCHANDISE', categoryName: 'MERCHANDISE', qtyUom: 'PCS', sortOrder: 9, unitPriceDivisor: 340, weekdayMixPct: 0, weekendHdMixPct: 0 },
             ];
 
       const months: EditableMonthTarget[] = qMonths.map((qm) => {
@@ -365,17 +366,34 @@ export function SalesTargetReport() {
                 avgPerCheckWeekday: Number(m.avgPerCheckWeekday ?? 470),
                 avgPerCheckWeekendHd: Number(m.avgPerCheckWeekendHd ?? 470),
                 historicalAvgPerCheck: Number(m.avgPerCheckWeekday ?? 470),
-                categories: Array.isArray(m.categories)
-                  ? m.categories.map((c: Record<string, unknown>) => ({
-                      categoryCode: String(c.categoryCode),
-                      categoryName: String(c.categoryName),
-                      qtyUom: String(c.qtyUom ?? 'PCS'),
-                      sortOrder: Number(c.sortOrder ?? 1),
-                      unitPriceDivisor: Number(c.unitPriceDivisor ?? 26),
-                      weekdayMixPct: Number(c.weekdayMixPct ?? 0),
-                      weekendHdMixPct: Number(c.weekendHdMixPct ?? 0),
-                    }))
-                  : [],
+                categories: (() => {
+                  const savedCats: EditableCategoryMix[] = Array.isArray(m.categories)
+                    ? m.categories.map((c: Record<string, unknown>) => ({
+                        categoryCode: String(c.categoryCode),
+                        categoryName: String(c.categoryName),
+                        qtyUom: String(c.qtyUom ?? 'PCS'),
+                        sortOrder: Number(c.sortOrder ?? 1),
+                        unitPriceDivisor: Number(c.unitPriceDivisor ?? 26),
+                        weekdayMixPct: Number(c.weekdayMixPct ?? 0),
+                        weekendHdMixPct: Number(c.weekendHdMixPct ?? 0),
+                      }))
+                    : [];
+                  const existingCodes = new Set(savedCats.map((c) => c.categoryCode));
+                  for (const master of categoryMaster) {
+                    if (master.IsActive && !existingCodes.has(master.CategoryCode)) {
+                      savedCats.push({
+                        categoryCode: master.CategoryCode,
+                        categoryName: master.CategoryName,
+                        qtyUom: master.QtyUOM,
+                        sortOrder: master.SortOrder,
+                        unitPriceDivisor: Number(master.DefaultUnitPrice),
+                        weekdayMixPct: 0,
+                        weekendHdMixPct: 0,
+                      });
+                    }
+                  }
+                  return savedCats.sort((a, b) => a.sortOrder - b.sortOrder);
+                })(),
               }));
 
               setWorksheetTarget({
@@ -546,6 +564,7 @@ export function SalesTargetReport() {
       basisMonthDateInput,
       basisOption,
       buildBlankWorksheet,
+      categoryMaster,
       mixSourceMode,
       selectedStore,
       targetQuarter,

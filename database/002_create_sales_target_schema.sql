@@ -29,14 +29,6 @@ BEGIN
 END
 GO
 
--- Clean up obsolete MERCHANDISE category references if tables already exist
-IF OBJECT_ID('dbo.tbl_sales_target_category_map', 'U') IS NOT NULL
-    DELETE FROM [dbo].[tbl_sales_target_category_map] WHERE [CategoryCode] = 'MERCHANDISE';
-IF OBJECT_ID('dbo.tbl_sales_target_category_mix', 'U') IS NOT NULL
-    DELETE FROM [dbo].[tbl_sales_target_category_mix] WHERE [CategoryCode] = 'MERCHANDISE';
-DELETE FROM [dbo].[tbl_sales_target_category] WHERE [CategoryCode] = 'MERCHANDISE';
-GO
-
 -- Seed / Upsert Default Categories (aligned with agg_daily_* tables in usp_RefreshDailySummaries)
 MERGE INTO [dbo].[tbl_sales_target_category] AS target
 USING (
@@ -48,7 +40,8 @@ USING (
         ('JCOOL',        'J.COOL',         'PCS',   190.0000, 0.020000, 5, 1),
         ('PASTRY_PASTA', 'PASTRY PASTA',   'PCS',   150.0000, 0.060000, 6, 1),
         ('FOOD',         'FOOD',           'PCS',   340.0000, 0.000000, 7, 1),
-        ('BREWBOX',      'BREWBOX',        'BOXES', 650.0000, 0.000000, 8, 1)
+        ('BREWBOX',      'BREWBOX',        'BOXES', 650.0000, 0.000000, 8, 1),
+        ('MERCHANDISE',  'MERCHANDISE',    'PCS',   340.0000, 0.000000, 9, 1)
 ) AS source ([CategoryCode], [CategoryName], [QtyUOM], [DefaultUnitPrice], [DefaultMixPct], [SortOrder], [IsActive])
 ON target.[CategoryCode] = source.[CategoryCode]
 WHEN MATCHED THEN
@@ -141,11 +134,19 @@ VALUES
     ('BEVERAGE',     'FAMILYGROUP',   'Beverage Promo', 72, 1),
     ('BEVERAGE',     'FAMILYGROUP',   'Topping Bev.',   73, 1),
     -- 8. DONUT (agg_daily_donut: MajorGroup = 'Donut', FamilyGroup = 'Premium Donut', 'Donut Promo', 'Promotion', plus Donut Combo Boxes)
-    ('DONUT',        'MAJORGROUP',    'Donut',          80, 1),
-    ('DONUT',        'FAMILYGROUP',   'Premium Donut',  81, 1),
-    ('DONUT',        'FAMILYGROUP',   'Donut Promo',    82, 1),
-    ('DONUT',        'FAMILYGROUP',   'Promotion',      83, 1),
-    ('DONUT',        'FAMILYGROUP',   'Package',        84, 1);
+    ('DONUT',        'MAJORGROUP',    'Donut',                  80, 1),
+    ('DONUT',        'FAMILYGROUP',   'Premium Donut',          81, 1),
+    ('DONUT',        'FAMILYGROUP',   'Donut Promo',            82, 1),
+    ('DONUT',        'FAMILYGROUP',   'Promotion',              83, 1),
+    ('DONUT',        'FAMILYGROUP',   'Package',                84, 1),
+    -- 9. MERCHANDISE (agg_daily_merchandise: Hardware, Eco Bags 8242001/30138, Drip Coffee 10g)
+    ('MERCHANDISE',  'MAJORGROUP',    'Merchandise',            90, 1),
+    ('MERCHANDISE',  'MAJORGROUP',    'Drip Coffee',            91, 1),
+    ('MERCHANDISE',  'FAMILYGROUP',   'Hardware',               92, 1),
+    ('MERCHANDISE',  'FAMILYGROUP',   'Drip Coffe 10g',         93, 1),
+    ('MERCHANDISE',  'FAMILYGROUP',   'Drip Coffee Package 10g',94, 1),
+    ('MERCHANDISE',  'ITEMNUMBER',    '8242001',                95, 1),
+    ('MERCHANDISE',  'ITEMNUMBER',    '30138',                  96, 1);
 GO
 
 /* =========================================================================
@@ -174,7 +175,7 @@ BEGIN
 END
 GO
 
--- Seed common Philippine Holidays for 2025 & 2026
+-- Seed common Philippine Holidays for 2025, 2026 & 2027
 MERGE INTO [dbo].[tbl_sales_calendar_holiday] AS target
 USING (
     VALUES
@@ -211,7 +212,25 @@ USING (
         ('2026-12-24', 'Christmas Eve',               'SPECIAL', 1, 'Dec 24'),
         ('2026-12-25', 'Christmas Day',               'REGULAR', 1, 'Dec 25'),
         ('2026-12-30', 'Rizal Day',                   'REGULAR', 1, 'Dec 30'),
-        ('2026-12-31', 'Last Day of the Year',        'SPECIAL', 1, 'Dec 31')
+        ('2026-12-31', 'Last Day of the Year',        'SPECIAL', 1, 'Dec 31'),
+        ('2027-01-01', 'New Year''s Day',             'REGULAR', 1, 'Jan 1'),
+        ('2027-02-06', 'Chinese New Year',            'SPECIAL', 1, 'Feb 6'),
+        ('2027-03-25', 'Maundy Thursday',             'REGULAR', 1, 'Holy Week'),
+        ('2027-03-26', 'Good Friday',                 'REGULAR', 1, 'Holy Week'),
+        ('2027-03-27', 'Black Saturday',              'SPECIAL', 1, 'Holy Week'),
+        ('2027-04-09', 'Araw ng Kagitingan',          'REGULAR', 1, 'Apr 9'),
+        ('2027-05-01', 'Labor Day',                   'REGULAR', 1, 'May 1'),
+        ('2027-06-12', 'Independence Day',            'REGULAR', 1, 'Jun 12'),
+        ('2027-08-21', 'Ninoy Aquino Day',            'SPECIAL', 1, 'Aug 21'),
+        ('2027-08-30', 'National Heroes Day',         'REGULAR', 1, 'Aug 30'),
+        ('2027-11-01', 'All Saints'' Day',            'SPECIAL', 1, 'Nov 1'),
+        ('2027-11-02', 'All Souls'' Day',             'SPECIAL', 1, 'Nov 2'),
+        ('2027-11-30', 'Bonifacio Day',               'REGULAR', 1, 'Nov 30'),
+        ('2027-12-08', 'Feast of Immaculate Conception','SPECIAL', 1, 'Dec 8'),
+        ('2027-12-24', 'Christmas Eve',               'SPECIAL', 1, 'Dec 24'),
+        ('2027-12-25', 'Christmas Day',               'REGULAR', 1, 'Dec 25'),
+        ('2027-12-30', 'Rizal Day',                   'REGULAR', 1, 'Dec 30'),
+        ('2027-12-31', 'Last Day of the Year',        'SPECIAL', 1, 'Dec 31')
 ) AS source ([HolidayDate], [HolidayName], [HolidayType], [TreatAsWeekend], [Remarks])
 ON target.[HolidayDate] = CAST(source.[HolidayDate] AS DATE)
 WHEN NOT MATCHED THEN
